@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from smtp_sink import SmtpSink
 
 FAKE_OMNIGENT = Path(__file__).parent / "fake_omnigent.py"
 
@@ -80,6 +81,13 @@ def isolated_state(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
 
 
+@pytest.fixture(autouse=True)
+def no_smtp_from_environment(monkeypatch):
+    """No real email from tests: the user's OMNIMAESTRO_SMTP_* variables never reach the apps under test."""
+    for name in [name for name in os.environ if name.startswith("OMNIMAESTRO_SMTP_")]:
+        monkeypatch.delenv(name)
+
+
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     """Root with a repo with a remote (local bare), a repo without a remote and a plain folder."""
@@ -115,3 +123,11 @@ def fake_omni(tmp_path: Path, monkeypatch):
     pid_file = state / "server.pid"
     if pid_file.exists() and is_alive(int(pid_file.read_text())):
         os.kill(int(pid_file.read_text()), signal.SIGTERM)
+
+
+@pytest.fixture
+def smtp_sink():
+    """Capture SMTP server on a free local port: `.messages`, `.envelopes`, `.logins`."""
+    sink = SmtpSink()
+    yield sink
+    sink.close()

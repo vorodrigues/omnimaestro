@@ -77,6 +77,8 @@ def parse_config(argv: list[str] | None = None) -> Config:
     root = args.root.expanduser().resolve()
     if not root.is_dir():
         parser.error(f"--root {args.root} is not an existing directory")
+    if args.smtp_host and not (args.smtp_from and args.smtp_to):
+        parser.error("--smtp-host requires --smtp-from and --smtp-to (or OMNIMAESTRO_SMTP_FROM and OMNIMAESTRO_SMTP_TO)")
     return Config(
         root=root,
         omnigent_url=args.omnigent_url.rstrip("/"),

@@ -2,6 +2,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from omnimaestro.cli import parse_config
 
 OMNIMAESTRO = str(Path(sys.executable).parent / "omnimaestro")
@@ -61,3 +63,10 @@ def test_smtp_from_environment_and_flags_override(tmp_path, monkeypatch):
 
     config = parse_config(["--root", str(tmp_path), "--smtp-host", "other", "--smtp-port", "25", "--no-vault-versioning"])
     assert (config.smtp.host, config.smtp.port, config.vault_versioning) == ("other", 25, False)
+
+
+def test_smtp_host_without_sender_or_recipient_fails(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        parse_config(["--root", str(tmp_path), "--smtp-host", "smtp.example.com", "--smtp-to", "me@example.com"])
+    assert exit_info.value.code == 2
+    assert "--smtp-host requires --smtp-from and --smtp-to" in capsys.readouterr().err

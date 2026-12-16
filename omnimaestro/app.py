@@ -1,3 +1,4 @@
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -8,6 +9,7 @@ from omnimaestro.events import EventBus
 from omnimaestro.gitops import default_worktrees_dir
 from omnimaestro.index import Index, default_index_path
 from omnimaestro.mcp_server import OmnimaestroTools, mcp_router
+from omnimaestro.notifications import Notifier
 from omnimaestro.projects import Project
 from omnimaestro.registry import Registry
 
@@ -26,6 +28,8 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
     # The files are the source of truth: the index starts from them.
     app.state.registry.rebuild_index()
     app.state.events = EventBus()
+    app.state.notifier = Notifier.from_config(config)
+    app.state.events.subscribe(partial(app.state.notifier.on_event, app.state.registry))
     app.include_router(mcp_router(OmnimaestroTools(app.state.registry, app.state.events)))
 
     @app.get("/api/projects")
