@@ -1,0 +1,26 @@
+spec_version: 1
+name: omnimaestro-spike
+description: Omnimaestro Phase 0 spike agent (Claude Code native, auto permission mode).
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+    permission_mode: auto
+
+prompt: |
+  You are a spike test agent. Follow the user's instructions literally and keep
+  answers to one short line.
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+
+tools:
+  omnimaestro:
+    type: mcp
+    url: http://127.0.0.1:6899/mcp
+    headers:
+      X-Omnimaestro-Probe: static-bundle-header

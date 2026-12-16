@@ -1,0 +1,20 @@
+spec_version: 1
+name: omnimaestro-spike-plugin
+description: Omnimaestro spike agent whose MCP server is declared as a Claude Code plugin .mcp.json (per-session header).
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+    permission_mode: auto
+
+prompt: |
+  You are a spike test agent. Follow the user's instructions literally and keep
+  answers to one short line.
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+

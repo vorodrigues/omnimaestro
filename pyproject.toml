@@ -1,0 +1,26 @@
+[project]
+name = "omnimaestro"
+version = "0.1.0"
+description = "Local agentic factory: a Kanban that drives an SDD cycle over git Projects, running agents through Omnigent."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+omnimaestro = "omnimaestro.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.1",
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+# The built UI is gitignored but must ship with the package.
+artifacts = ["omnimaestro/static/"]
