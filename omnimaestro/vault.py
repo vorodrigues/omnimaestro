@@ -41,6 +41,8 @@ EVIDENCE_RE = re.compile(r"^- \*\*Evidence:\*\*(?: (.*))?$")
 LOG_RE = re.compile(r"^- \*\*\[(\d+)\] (Generator|Evaluator \((approved|rejected)\)|Blocked):\*\*(?: (.*))?$")
 CARD_TITLE_RE = re.compile(r"^# (CARD-\d{2}): (.*)$")
 
+KEEP = object()  # "leave unchanged" for optional arguments where None is a meaningful value
+
 # Serializes every read-modify-write so concurrent callers (MCP, UI, engine) never lose updates.
 _LOCK = threading.RLock()
 _reserved_numbers: dict[Path, set[int]] = {}
@@ -103,27 +105,46 @@ def _render_item(prefix: str, text: str, indent: str = "  ") -> list[str]:
 
 @dataclass
 class Document:
-    """SPEC.md or PLAN.md: frontmatter (status, session_id, updated_at) and a verbatim markdown body."""
+    """SPEC.md or PLAN.md: frontmatter (status, session_id, updated_at) and a verbatim markdown body.
+
+    Additive, optional frontmatter (omitted while at its default): `title` (the Plan title, SPEC.md only),
+    `attention` (as on cards) and `question` (the pending agent question, see `Card.question`).
+    """
 
     status: str
     session_id: str | None
     updated_at: str
     body: str
+    title: str | None = None
+    attention: str = "none"
+    question: dict | None = None
 
 
 def _read_document(path: Path) -> Document:
     meta, body = _load(path)
     try:
-        document = Document(status=meta["status"], session_id=meta["session_id"], updated_at=meta["updated_at"], body=body)
+        document = Document(
+            status=meta["status"], session_id=meta["session_id"], updated_at=meta["updated_at"], body=body,
+            title=meta.get("title"), attention=meta.get("attention", "none"), question=meta.get("question"),
+        )
     except KeyError as missing:
         raise VaultError(f"{path}: missing frontmatter field {missing}") from None
     _check(path, "status", document.status, DOC_STATUSES)
+    _check(path, "attention", document.attention, ATTENTIONS)
     return document
+
+
+def _optional_meta(title: str | None, attention: str, question: dict | None) -> dict:
+    return ({"title": title} if title is not None else {}) | ({"attention": attention} if attention != "none" else {}) | (
+        {"question": question} if question is not None else {}
+    )
 
 
 def _write_document(path: Path, document: Document) -> None:
     _check(path, "status", document.status, DOC_STATUSES)
+    _check(path, "attention", document.attention, ATTENTIONS)
     meta = {"status": document.status, "session_id": document.session_id, "updated_at": document.updated_at}
+    meta |= _optional_meta(document.title, document.attention, document.question)
     _atomic_write(path, _dump(meta, document.body))
 
 
@@ -170,6 +191,9 @@ class Card:
     criteria: list[Criterion] = field(default_factory=list)
     references: str = ""
     log: list[LogEntry] = field(default_factory=list)
+    # Pending agent question (optional frontmatter, set with `attention: question`):
+    # {session_id, elicitation_id, params} as received from the Omnigent elicitation.
+    question: dict | None = None
 
 
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
@@ -209,7 +233,7 @@ def _render_card(card: Card) -> str:
     for entry in card.log:
         label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
         lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
-    meta = {name: getattr(card, name) for name in CARD_FRONTMATTER}
+    meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | _optional_meta(None, "none", card.question)
     return _dump(meta, "\n".join(lines).rstrip("\n") + "\n")
 
 
@@ -274,6 +298,7 @@ def _read_card(path: Path) -> Card:
         criteria=criteria,
         references="\n".join(sections["References"]).strip("\n"),
         log=log,
+        question=meta.get("question"),
     )
     _validate_card(path, card)
     return card
@@ -333,12 +358,12 @@ class PlanVault:
         plan = self.read_plan()
         return "execution" if plan is not None and plan.status == "approved" else "planning"
 
-    def create(self, session_id: str | None = None) -> Document:
-        """Create the Plan directory with its SPEC.md (`under_development`, empty body)."""
+    def create(self, session_id: str | None = None, title: str | None = None) -> Document:
+        """Create the Plan directory with its SPEC.md (`under_development`, empty body, the Plan title)."""
         with _LOCK:
             if self.path.exists():
                 raise VaultError(f"{self.id}: {self.path} already exists")
-            document = Document("under_development", session_id, now(), "")
+            document = Document("under_development", session_id, now(), "", title=title)
             _write_document(self.spec_path, document)
             self._sync()
             return document
@@ -351,16 +376,16 @@ class PlanVault:
     def read_plan(self) -> Document | None:
         return _read_document(self.plan_path) if self.plan_path.is_file() else None
 
-    def write_spec(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None) -> Document:
-        """Update SPEC.md (None keeps a field). Allowed only while the Plan is in Specification."""
+    def write_spec(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None, question=KEEP) -> Document:
+        """Update SPEC.md (None keeps a field; `question` is kept unless given, None clears it). Allowed only while the Plan is in Specification."""
         with _LOCK:
             current = self.read_spec()
             if current.status == "approved":
                 raise FrozenFileError(f"{self.id}: SPEC.md is approved and frozen; it can only change while the Plan is in Specification")
-            return self._update_document(self.spec_path, current, body, status, session_id)
+            return self._update_document(self.spec_path, current, body, status, session_id, question)
 
-    def write_plan(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None) -> Document:
-        """Create/update PLAN.md (None keeps a field). Allowed only while the Plan is in Planning.
+    def write_plan(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None, question=KEEP) -> Document:
+        """Create/update PLAN.md (None keeps a field; `question` as in `write_spec`). Allowed only while the Plan is in Planning.
 
         A PLAN.md that becomes `under_review` or `approved` must be decomposable; otherwise
         PlanValidationError is raised and nothing is written.
@@ -373,15 +398,18 @@ class PlanVault:
             current = self.read_plan() or Document("under_development", None, "", "")
             if (status or current.status) != "under_development":
                 parse_plan(body if body is not None else current.body)
-            return self._update_document(self.plan_path, current, body, status, session_id)
+            return self._update_document(self.plan_path, current, body, status, session_id, question)
 
-    def _update_document(self, path: Path, current: Document, body, status, session_id) -> Document:
-        document = Document(
+    def _update_document(self, path: Path, current: Document, body, status, session_id, question) -> Document:
+        document = replace(
+            current,
             status=current.status if status is None else status,
             session_id=current.session_id if session_id is None else session_id,
             updated_at=now(),
             body=current.body if body is None else body,
         )
+        if question is not KEEP:
+            document.question, document.attention = question, "none" if question is None else "question"
         _write_document(path, document)
         self._sync()
         return document

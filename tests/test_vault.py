@@ -101,6 +101,32 @@ def test_spec_and_plan_round_trip(plan):
     assert frontmatter(plan.plan_path)["session_id"] == "123"  # quoted, stays a string
 
 
+def test_title_attention_and_pending_question_are_optional_frontmatter(project):
+    """Additive fields: absent while at their default, so older files read unchanged."""
+    question = {"session_id": "spec-1", "elicitation_id": "elicit_1", "params": {"message": "Claude has a question", "ask_user_question": {"questions": [{"question": "Qual?", "options": [{"label": "A"}]}]}}}
+    plan = PlanVault.at(project, 1, "exemplo", "with-remote")
+    plan.create(title="Exemplo de título")
+    assert frontmatter(plan.spec_path)["title"] == "Exemplo de título"
+
+    asked = plan.write_spec(body=SPEC_BODY, question=question)
+    assert plan.read_spec() == asked and (asked.title, asked.attention, asked.question) == ("Exemplo de título", "question", question)
+    assert frontmatter(plan.spec_path)["attention"] == "question"
+    plan.write_spec(status="under_review")  # other writes keep the question
+    assert plan.read_spec().question == question
+    cleared = plan.write_spec(question=None)
+    assert (cleared.attention, cleared.question) == ("none", None)
+    assert set(frontmatter(plan.spec_path)) == {"status", "session_id", "updated_at", "title"}
+
+    plan.write_spec(status="approved")
+    plan.write_plan(session_id="plan-1", question=question)
+    assert (plan.read_plan().attention, plan.read_plan().question, plan.read_plan().title) == ("question", question, None)
+    plan.write_plan(body=VALID_PLAN, status="approved", question=None)
+    plan.create_cards()
+    card = plan.update_card("CARD-01", lambda c: [setattr(c, "attention", "question"), setattr(c, "question", question)])
+    assert plan.read_card("CARD-01") == card and frontmatter(plan.card_path("CARD-01"))["question"] == question
+    assert "question" not in frontmatter(plan.card_path("CARD-02"))
+
+
 def test_card_round_trip_preserves_frontmatter_and_body(plan):
     approve_spec_and_plan(plan)
     plan.create_cards()

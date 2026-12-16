@@ -1,7 +1,8 @@
 """Stand-in for an Omnigent server (0.20.0 API shapes), run in-process (`FakeOmnigent`) or as a script (`python fake_omnigent.py PORT`).
 
 It records every request, keeps agents/projects/sessions in memory, and lets tests script responses:
-`fake.script(method, path, status, body)` overrides a route; `fake.streams[session_id]` is the raw SSE body of its stream.
+`fake.script(method, path, status, body)` overrides a route; `fake.streams[session_id]` is the raw SSE body of its stream
+(sent on every connection, then `[DONE]`).
 """
 
 import hashlib
@@ -171,8 +172,9 @@ def make_handler(fake: FakeOmnigent):
             request = Recorded(self.command, url.path, parse_qs(url.query), dict(self.headers.items()), body)
             fake.requests.append(request)
             parts = url.path.strip("/").split("/")
-            if self.command == "GET" and parts[:2] == ["v1", "sessions"] and parts[3:] == ["stream"] and parts[2] in fake.streams:
-                self._send(200, (fake.streams[parts[2]] + "data: [DONE]\n\n").encode(), "text/event-stream")
+            # A session's stream replays its scripted body (none by default) and ends.
+            if self.command == "GET" and parts[:2] == ["v1", "sessions"] and parts[3:] == ["stream"] and (parts[2] in fake.streams or parts[2] in fake.sessions):
+                self._send(200, (fake.streams.get(parts[2], "") + "data: [DONE]\n\n").encode(), "text/event-stream")
                 return
             status, payload = fake.handle(request)
             self._send(status, json.dumps(payload).encode(), "application/json")

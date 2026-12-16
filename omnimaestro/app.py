@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 
@@ -5,11 +6,13 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from omnimaestro.config import Config
+from omnimaestro.engine import Engine
 from omnimaestro.events import EventBus
 from omnimaestro.gitops import default_worktrees_dir
 from omnimaestro.index import Index, default_index_path
 from omnimaestro.mcp_server import OmnimaestroTools, mcp_router
 from omnimaestro.notifications import Notifier
+from omnimaestro.omnigent_client import OmnigentClient
 from omnimaestro.projects import Project
 from omnimaestro.registry import Registry
 
@@ -20,7 +23,27 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
     if not (STATIC_DIR / "index.html").is_file():
         raise RuntimeError(f"UI not built ({STATIC_DIR} is missing); run `npm --prefix frontend install && npm --prefix frontend run build`")
 
-    app = FastAPI(title="Omnimaestro")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # `app.state.omnigent` is resolved by the CLI before the server starts; without it (an app serving
+        # only the UI and MCP, as in tests) there is no engine.
+        setup = getattr(app.state, "omnigent", None)
+        app.state.engine = None
+        if setup is None:
+            yield
+            return
+        # A long-lived client on the server's loop.
+        client = OmnigentClient(config.omnigent_url)
+        app.state.engine = Engine(app.state.registry, app.state.events, app.state.notifier, client, setup, tools.owners)
+        await app.state.engine.start()
+        try:
+            yield
+        finally:
+            await app.state.engine.close()
+            await client.aclose()
+            app.state.notifier.close()
+
+    app = FastAPI(title="Omnimaestro", lifespan=lifespan)
     app.state.config = config
     app.state.projects = projects
     app.state.index = Index(default_index_path(config.root))
@@ -30,7 +53,8 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
     app.state.events = EventBus()
     app.state.notifier = Notifier.from_config(config)
     app.state.events.subscribe(partial(app.state.notifier.on_event, app.state.registry))
-    app.include_router(mcp_router(OmnimaestroTools(app.state.registry, app.state.events)))
+    tools = OmnimaestroTools(app.state.registry, app.state.events)
+    app.include_router(mcp_router(tools))
 
     @app.get("/api/projects")
     def list_projects() -> list[dict]:

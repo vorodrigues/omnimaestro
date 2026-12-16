@@ -10,7 +10,7 @@ from pathlib import Path
 
 from omnimaestro.vault import PlanVault
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE projects (name TEXT PRIMARY KEY);
 CREATE TABLE plans (
@@ -18,6 +18,7 @@ CREATE TABLE plans (
     stage TEXT NOT NULL,
     spec_status TEXT NOT NULL, spec_session_id TEXT, spec_updated_at TEXT NOT NULL,
     plan_status TEXT, plan_session_id TEXT, plan_updated_at TEXT,
+    title TEXT, spec_attention TEXT NOT NULL, plan_attention TEXT,
     PRIMARY KEY (project, number)
 );
 CREATE TABLE cards (
@@ -78,10 +79,11 @@ class Index:
             return
         spec, doc = plan.read_spec(), plan.read_plan()
         self._conn.execute(
-            "INSERT INTO plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (project, plan.number, plan.id, plan.slug, str(plan.path), plan.stage(),
              spec.status, spec.session_id, spec.updated_at,
-             doc and doc.status, doc and doc.session_id, doc and doc.updated_at),
+             doc and doc.status, doc and doc.session_id, doc and doc.updated_at,
+             spec.title, spec.attention, doc and doc.attention),
         )
         for card in plan.list_cards():
             self._conn.execute(

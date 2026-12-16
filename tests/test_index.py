@@ -8,12 +8,12 @@ from plan_samples import VALID_PLAN
 def build_vaults(base: Path, index: Index) -> None:
     """Plans in every stage across two Projects, written through the vault (which keeps the index in sync)."""
     specifying = PlanVault.at(base / "alpha", 1, "specifying", "alpha", index)
-    specifying.create(session_id="spec-1")
+    specifying.create(session_id="spec-1", title="Specifying")
 
     planning = PlanVault.at(base / "alpha", 2, "planning", "alpha", index)
     planning.create()
     planning.write_spec(body="# SPEC", status="approved")
-    planning.write_plan(body=VALID_PLAN, status="under_review", session_id="plan-2")
+    planning.write_plan(body=VALID_PLAN, status="under_review", session_id="plan-2", question={"session_id": "plan-2", "elicitation_id": "e1", "params": {}})
 
     executing = PlanVault.at(base / "beta", 1, "executing", "beta", index)
     executing.create()
@@ -39,6 +39,7 @@ def test_index_follows_vault_writes(tmp_path):
         ("alpha", "PLAN-002", "planning", "approved", "under_review"),
         ("beta", "PLAN-001", "execution", "approved", "approved"),
     ]
+    assert [(p["title"], p["spec_attention"], p["plan_attention"]) for p in index.plans()] == [("Specifying", "none", None), (None, "none", "question"), (None, "none", "none")]
     cards = index.cards("beta", 1)
     assert [(c["id"], c["column"], c["attention"], c["depends_on"], c["generator_session_id"]) for c in cards] == [
         ("CARD-01", "executing", "none", [], "gen-1"),
