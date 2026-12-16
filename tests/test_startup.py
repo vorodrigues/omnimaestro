@@ -1,21 +1,23 @@
 """Omnigent detection/auto-start, exercised through the real `omnimaestro` process and a fake `omni`."""
 
-import os
+import json
 import signal
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 import pytest
 
+from omnimaestro.agents import AGENT_NAMES
 from omnimaestro.omnigent import OmnigentError, ensure_omnigent
 from conftest import FAKE_OMNIGENT, free_port, http_ok, is_alive, wait_for
 
 OMNIMAESTRO = str(Path(sys.executable).parent / "omnimaestro")
 
 
-def run_omnimaestro(root, omnigent_url, tmp_path):
-    ui_port = free_port()
+def run_omnimaestro(root, omnigent_url, tmp_path, ui_port=None):
+    ui_port = ui_port or free_port()
     log = open(tmp_path / "omnimaestro.log", "w")
     proc = subprocess.Popen(
         [OMNIMAESTRO, "--root", str(root), "--omnigent-url", omnigent_url, "--port", str(ui_port)],
@@ -77,3 +79,21 @@ def test_missing_omni_command_fails_clearly(monkeypatch, tmp_path):
     with pytest.raises(OmnigentError, match="`omni` command is not on PATH"):
         with ensure_omnigent(f"http://127.0.0.1:{free_port()}"):
             pass
+
+
+def test_two_startups_register_each_agent_and_project_once(root, fake_omni, tmp_path):
+    server = subprocess.Popen([sys.executable, str(FAKE_OMNIGENT), str(fake_omni.port)])
+    try:
+        assert wait_for(lambda: http_ok(f"{fake_omni.url}/health"))
+        ui_port = free_port()  # the MCP URL baked into the bundles depends on it
+        for _ in range(2):
+            proc, ui = run_omnimaestro(root, fake_omni.url, tmp_path, ui_port)
+            proc.send_signal(signal.SIGINT)
+            assert proc.wait(timeout=15) == 0
+        agents = json.load(urllib.request.urlopen(f"{fake_omni.url}/v1/agents?scope=user&limit=50"))["data"]
+        projects = json.load(urllib.request.urlopen(f"{fake_omni.url}/v1/projects"))["data"]
+        assert sorted((a["name"], a["version"]) for a in agents) == sorted((name, 1) for name in AGENT_NAMES)
+        assert [p["name"] for p in projects] == ["with-remote"]  # the only discovered Project
+    finally:
+        server.terminate()
+        server.wait()

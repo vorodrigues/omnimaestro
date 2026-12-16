@@ -1,0 +1,111 @@
+"""Deterministic first message of each agent session, assembled from the vault files (no LLM).
+
+Every agent gets the Project's guidelines and wikis (read from the main checkout). The generator and
+the evaluator also get the SPEC, the Patterns of the PLAN and their card; the evaluator gets the card
+definition only, so nothing produced by the generator session reaches it.
+"""
+
+from pathlib import Path
+
+from omnimaestro.gitops import card_branch, plan_branch
+from omnimaestro.plan_parser import parse_plan
+from omnimaestro.projects import Project
+from omnimaestro.vault import VAULT_DIR, Card, PlanVault
+
+
+def _file(label: str, text: str) -> str:
+    return f'<file path="{label}">\n{text.strip()}\n</file>'
+
+
+def _vault_folder(project: Project, folder: str) -> str:
+    """Every text file of `.omnimaestro/<folder>/`, inline; other files by path only."""
+    base = project.path / VAULT_DIR / folder
+    paths = sorted(p for p in base.rglob("*") if p.is_file() and not any(part.startswith(".") for part in p.relative_to(base).parts)) if base.is_dir() else []
+    blocks = []
+    for path in paths:
+        label = f"{VAULT_DIR}/{folder}/{path.relative_to(base)}"
+        try:
+            blocks.append(_file(label, path.read_text(encoding="utf-8")))
+        except UnicodeDecodeError:
+            blocks.append(f"- {label}: not a text file; read it at {path} if needed.")
+    return "\n\n".join(blocks) or "(none)"
+
+
+def _identifiers(rows: list[tuple[str, str]]) -> str:
+    return "\n".join(f"- {name}: {value}" for name, value in rows)
+
+
+def _message(role: str, identifiers: list[tuple[str, str]], project: Project, sections: list[tuple[str, str]], start: str) -> str:
+    parts = [
+        f"# Omnimaestro {role} assignment",
+        "## Identifiers\n\n" + _identifiers(identifiers),
+        f"## Guidelines\n\nFrom {project.path / VAULT_DIR / 'guidelines'}:\n\n" + _vault_folder(project, "guidelines"),
+        f"## Wikis\n\nFrom {project.path / VAULT_DIR / 'wikis'}:\n\n" + _vault_folder(project, "wikis"),
+        *(f"## {title}\n\n{body}" for title, body in sections),
+        f"## Start\n\n{start}",
+    ]
+    return "\n\n".join(parts) + "\n"
+
+
+def _plan_ids(project: Project, plan: PlanVault, workspace: Path) -> list[tuple[str, str]]:
+    return [("Project", project.name), ("Plan", plan.id), ("Workspace (your current directory)", str(workspace))]
+
+
+def _card_definition(card: Card) -> str:
+    """The card as planned: title, description, tasks, criteria and references, without any execution state."""
+
+    def items(entries) -> list[str]:
+        return [f"- {entry.id}: " + entry.text.replace("\n", "\n  ") for entry in entries]
+
+    lines = [f"# {card.id}: {card.title}", ""]
+    if card.description:
+        lines += [card.description, ""]
+    lines += ["## Tasks", "", *items(card.tasks), "", "## Success Criteria", "", *items(card.criteria), "", "## References", ""]
+    if card.references:
+        lines.append(card.references)
+    return "\n".join(lines)
+
+
+def _card_context(project: Project, plan: PlanVault, card: Card, workspace: Path) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    identifiers = _plan_ids(project, plan, workspace) + [
+        ("Card", card.id),
+        ("Task ids", ", ".join(t.id for t in card.tasks)),
+        ("Success criterion ids", ", ".join(c.id for c in card.criteria)),
+        ("Card branch (checked out in the workspace)", card_branch(plan.number, card.id)),
+        ("Plan branch", plan_branch(plan.number)),
+    ]
+    sections = [
+        ("SPEC", _file("SPEC.md", plan.read_spec().body)),
+        ("PLAN Patterns", parse_plan(plan.read_plan().body).patterns),
+    ]
+    return identifiers, sections
+
+
+def specifier_message(project: Project, plan: PlanVault, workspace: Path, title: str, description: str) -> str:
+    identifiers = _plan_ids(project, plan, workspace) + [("SPEC file (written only through spec_submit)", str(plan.spec_path))]
+    sections = [("Plan title", title.strip()), ("Initial description", description.strip())]
+    start = "Read the inputs, then converse with the user through AskUserQuestion until every agreement is closed, and only then call spec_submit."
+    return _message("SPECIFIER", identifiers, project, sections, start)
+
+
+def planner_message(project: Project, plan: PlanVault, workspace: Path) -> str:
+    identifiers = _plan_ids(project, plan, workspace) + [("PLAN file (written only through plan_submit)", str(plan.plan_path))]
+    sections = [("Approved SPEC", _file("SPEC.md", plan.read_spec().body))]
+    start = "Write the PLAN for this SPEC and submit it with plan_submit, fixing and resubmitting until it is accepted."
+    return _message("PLANNER", identifiers, project, sections, start)
+
+
+def generator_message(project: Project, plan: PlanVault, card_id: str, workspace: Path) -> str:
+    card = plan.read_card(card_id)
+    identifiers, sections = _card_context(project, plan, card, workspace)
+    sections.append(("Card", _file(plan.card_path(card_id).name, plan.card_path(card_id).read_text(encoding="utf-8"))))
+    start = f"Execute {card.id}: mark each task with card_check_task as you complete it, commit, call card_submit and end with the final JSON."
+    return _message("GENERATOR", identifiers, project, sections, start)
+
+
+def evaluator_message(project: Project, plan: PlanVault, card_id: str, workspace: Path) -> str:
+    card = plan.read_card(card_id)
+    identifiers, sections = _card_context(project, plan, card, workspace)
+    sections.append(("Card", _file(plan.card_path(card_id).name, _card_definition(card))))
+    start = f"Evaluate {card.id}: record each criterion with card_set_criterion, then end with the final JSON verdict."
+    return _message("EVALUATOR", identifiers, project, sections, start)

@@ -1,0 +1,18 @@
+spec_version: 1
+name: omnimaestro-specifier
+description: "Omnimaestro specifier: talks with the user until every agreement is closed, then submits the Plan's SPEC."
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+    permission_mode: auto
+
+# Passed to Claude Code as --append-system-prompt.
+instructions: PROMPT.md
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none

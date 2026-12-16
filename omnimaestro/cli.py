@@ -7,6 +7,7 @@ from pathlib import Path
 
 import uvicorn
 
+from omnimaestro.agents import setup_omnigent
 from omnimaestro.app import create_app
 from omnimaestro.config import Config, SmtpConfig
 from omnimaestro.omnigent import OmnigentError, ensure_omnigent
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
     try:
         with ensure_omnigent(config.omnigent_url):
+            app.state.omnigent = setup_omnigent(config, projects)
             log.info("Omnimaestro UI at http://localhost:%d", config.port)
             uvicorn.run(app, host="127.0.0.1", port=config.port, log_level="warning")
     except KeyboardInterrupt:

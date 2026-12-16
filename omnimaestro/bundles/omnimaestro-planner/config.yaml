@@ -1,0 +1,18 @@
+spec_version: 1
+name: omnimaestro-planner
+description: "Omnimaestro planner: turns an approved SPEC into a PLAN with patterns and a DAG of cards, without conversation."
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+    permission_mode: auto
+
+# Passed to Claude Code as --append-system-prompt.
+instructions: PROMPT.md
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none

@@ -1,0 +1,18 @@
+spec_version: 1
+name: omnimaestro-generator
+description: "Omnimaestro generator: executes one card of a PLAN in the card's worktree."
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+    permission_mode: auto
+
+# Passed to Claude Code as --append-system-prompt.
+instructions: PROMPT.md
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none

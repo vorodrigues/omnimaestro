@@ -1,0 +1,18 @@
+spec_version: 1
+name: omnimaestro-evaluator
+description: "Omnimaestro evaluator: independently evaluates one card against each of its success criteria."
+
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+    permission_mode: auto
+
+# Passed to Claude Code as --append-system-prompt.
+instructions: PROMPT.md
+
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
