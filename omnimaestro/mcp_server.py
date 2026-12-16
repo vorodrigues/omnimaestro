@@ -150,7 +150,7 @@ class OmnimaestroTools:
             current = getattr(vault.read_plan(), "session_id", None)
         else:
             card = vault.read_card(owner.card)
-            current = card.generator_session_id if owner.role == GENERATOR else (card.evaluator_session_ids or [None])[-1]
+            current = card.generator_session_id if owner.role == GENERATOR else card.current_evaluator
         if current != session_id:
             raise ToolError(f"Session {session_id} is no longer the {owner.role} of {owner.target}")
         # Generator tools only while executing, evaluator tools only while reviewing.

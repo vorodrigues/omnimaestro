@@ -10,7 +10,8 @@ import pytest
 from fake_omnigent import HOST_ID
 from omnimaestro.agent_context import generator_message, planner_message, rebase_message, rejection_message, retry_message, specifier_message
 from omnimaestro.agents import EVALUATOR, GENERATOR
-from omnimaestro.engine import EngineError, SessionStartError, parse_final_json
+from omnimaestro.engine import EngineError, SessionStartError, _set, parse_final_json
+from omnimaestro.vault import LogEntry
 from test_engine import (  # noqa: F401 (fixtures)
     DESCRIPTION, PROJECT, SPEC_BODY, TITLE, assigned, fake, kinds, mcp, messages, out, project, running, smtp_args, tool, until,
 )
@@ -582,3 +583,121 @@ def test_a_restart_restarts_a_missing_specifier_or_planner_once(project, fake):
 
     asyncio.run(third_run())
     assert len(fake.calls("POST", "/v1/sessions")) - before == 2
+
+
+def test_a_restart_while_the_next_evaluator_is_starting_never_applies_the_previous_verdict_again(project, fake, caplog):
+    caplog.set_level(logging.INFO, logger="omnimaestro.engine")
+    slow = {"session_start_attempts": 1000, "session_start_base_delay": 0.05, "session_start_max_delay": 0.05}
+    unavailable = {"error": {"code": "unavailable", "message": "runner pool exhausted"}}
+
+    async def first_run():
+        async with running(project.parent, fake, **slow) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01", "First try.")
+            first = await assigned(app, "CARD-01", "evaluator")
+            await evaluate(app, fake, vault, "CARD-01", "rejected")
+            await until(lambda: len(messages(fake, generator)) == 2)
+            # The second evaluator cannot start: the app stops while its start is in backoff.
+            fake.script("POST", "/v1/sessions", 503, unavailable)
+            failed = len(fake.calls("POST", "/v1/sessions"))
+            await generate(app, fake, vault, "CARD-01", "Second try.")
+            await until(lambda: len(fake.calls("POST", "/v1/sessions")) > failed + 1)
+            card = vault.read_card("CARD-01")
+            assert (card.column, card.iteration, card.evaluator_session_ids) == ("reviewing", 1, [first])
+            assert card.current_evaluator is None  # the review has no evaluator yet
+            return vault, generator, first
+
+    vault, generator, first = asyncio.run(first_run())
+    sent = len(messages(fake, generator))
+
+    async def second_run():
+        async with running(project.parent, fake, **slow) as app:
+            engine = app.state.engine
+            # The previous evaluator ends a turn again (its verdict is still its last message): ignored.
+            engine.watcher.watch(first)
+            await until(lambda: engine._handled.get(first) is not None)
+            await asyncio.sleep(0.2)
+            assert vault.read_card("CARD-01").iteration == 1
+            before = len([r for r in fake.calls("POST", "/v1/sessions") if r.json["agent_id"] == app.state.omnigent.agent_ids[EVALUATOR]])
+            fake.overrides.clear()
+            second = await assigned(app, "CARD-01", "evaluator")
+            await until(lambda: "turn end of evaluator " + first + " ignored" in caplog.text)
+
+            card = vault.read_card("CARD-01")
+            assert (card.column, card.iteration, card.evaluator_session_ids) == ("reviewing", 1, [first, second])
+            assert [(e.iteration, e.kind, e.verdict) for e in card.log] == [(0, "generator", None), (0, "evaluator", "rejected"), (1, "generator", None)]
+            assert len(messages(fake, generator)) == sent  # no second rejection
+            assert len(session_creations(fake, app, EVALUATOR)) - before == 1
+            await evaluate(app, fake, vault, "CARD-01", "approved")
+            await until(lambda: vault.read_card("CARD-01").column == "done")
+            assert vault.read_card("CARD-01").iteration == 1
+
+    asyncio.run(second_run())
+
+
+def test_a_restart_before_the_rejection_reached_the_generator_delivers_it_and_ignores_the_stale_final_json(project, fake, caplog):
+    caplog.set_level(logging.INFO, logger="omnimaestro.engine")
+
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01", "First try.")
+            await assigned(app, "CARD-01", "evaluator")
+            await evaluate(app, fake, vault, "CARD-01", "rejected")
+            await until(lambda: len(messages(fake, generator)) == 2)
+            return vault, generator, messages(fake, generator)[-1]
+
+    vault, generator, rejection = asyncio.run(first_run())
+    # As if the app had stopped right after writing the card and before sending the rejection.
+    vault.update_card("CARD-01", _set(pending_message=rejection))
+    session = fake.sessions[generator]
+    session["items"], session["status"] = session["items"][:-1], "idle"  # the stale final JSON is its latest message again
+    sent, sessions = len(messages(fake, generator)), len(fake.calls("POST", "/v1/sessions"))
+
+    async def second_run():
+        async with running(project.parent, fake) as app:
+            await until(lambda: len(messages(fake, generator)) == sent + 1)
+            assert messages(fake, generator)[-1] == rejection
+            await until(lambda: vault.read_card("CARD-01").pending_message is None)
+            await asyncio.sleep(0.3)
+            card = vault.read_card("CARD-01")
+            assert (card.column, card.iteration, card.generator_session_id) == ("executing", 1, generator)
+            assert [e.kind for e in card.log] == ["generator", "evaluator"]  # the stale JSON was not applied
+            await generate(app, fake, vault, "CARD-01", "Second try.")
+            await assigned(app, "CARD-01", "evaluator")
+            assert vault.read_card("CARD-01").column == "reviewing"
+
+    asyncio.run(second_run())
+    assert len(fake.calls("POST", "/v1/sessions")) == sessions + 1  # only the new evaluator
+    assert "has instructions its generator never received; delivering them" in caplog.text
+
+
+def test_a_restart_after_an_approved_verdict_and_before_the_merge_merges_without_a_second_verdict(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01")
+            return vault, await assigned(app, "CARD-01", "evaluator")
+
+    vault, evaluator = asyncio.run(first_run())
+    # As if the app had stopped right after recording the approved verdict and before merging.
+    def approved(card):
+        for criterion in card.criteria:
+            criterion.result, criterion.evidence = "passed", "ok"
+        card.log.append(LogEntry(card.iteration, "evaluator", "Verdict: approved.", "approved"))
+
+    vault.update_card("CARD-01", approved)
+    fake.reply(evaluator, json.dumps({"verdict": "approved", "criteria": [], "summary": "Verdict: approved."}))
+
+    async def second_run():
+        async with running(project.parent, fake) as app:
+            await until(lambda: vault.read_card("CARD-01").column == "done")
+            await assigned(app, "CARD-02")
+            await asyncio.sleep(0.3)
+            assert [(e.kind, e.verdict) for e in vault.read_card("CARD-01").log] == [("generator", None), ("evaluator", "approved")]
+
+    asyncio.run(second_run())
+    assert out(project, "log", "-1", "--format=%s", "omnimaestro/plan-001") == "PLAN-001: CARD-01 done"

@@ -197,6 +197,17 @@ class Card:
     # Pending agent question (optional frontmatter, set with `attention: question`):
     # {session_id, elicitation_id, params} as received from the Omnigent elicitation.
     question: dict | None = None
+    # Engine bookkeeping (optional frontmatter), so a restart never takes stale agent output for current:
+    # `review_start` is the length of `evaluator_session_ids` when the card last entered Reviewing;
+    # `pending_message` holds the instructions owed to the generator session until they are delivered.
+    review_start: int | None = None
+    pending_message: str | None = None
+
+    @property
+    def current_evaluator(self) -> str | None:
+        """The evaluator of the current review: the last id appended since the card entered Reviewing, if any."""
+        ids = self.evaluator_session_ids
+        return ids[-1] if len(ids) > (self.review_start or 0) else None
 
 
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
@@ -237,6 +248,7 @@ def _render_card(card: Card) -> str:
         label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
         lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
     meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | _optional_meta(None, "none", card.question)
+    meta |= {name: getattr(card, name) for name in ("review_start", "pending_message") if getattr(card, name) is not None}
     return _dump(meta, "\n".join(lines).rstrip("\n") + "\n")
 
 
@@ -302,6 +314,8 @@ def _read_card(path: Path) -> Card:
         references="\n".join(sections["References"]).strip("\n"),
         log=log,
         question=meta.get("question"),
+        review_start=meta.get("review_start"),
+        pending_message=meta.get("pending_message"),
     )
     _validate_card(path, card)
     return card
