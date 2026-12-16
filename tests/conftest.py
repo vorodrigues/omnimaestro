@@ -74,6 +74,12 @@ def isolated_git_config(monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path: Path, monkeypatch):
+    """The index and worktrees of the apps under test (also in CLI subprocesses) never land in the user's state dir."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+
+
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     """Root with a repo with a remote (local bare), a repo without a remote and a plain folder."""
