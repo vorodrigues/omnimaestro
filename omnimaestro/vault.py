@@ -32,7 +32,8 @@ MAX_ITERATIONS = 3
 STAGES = ("specification", "planning", "execution")
 
 PLAN_DIR_RE = re.compile(r"^PLAN-(\d{3,})-(.+)$")
-PLAN_BRANCH_RE = re.compile(r"^omnimaestro/plan-(\d+)\b")
+# Plan branches only; card branches (`omnimaestro/plan-<nnn>-card-<kk>`) never count as Plans.
+PLAN_BRANCH_RE = re.compile(r"^omnimaestro/plan-(\d+)$")
 TASK_RE = re.compile(r"^- \[([ x])\] (T\d+): ?(.*)$")
 CRITERION_RE = re.compile(r"^- \[([ x])\] (C\d+): ?(.*)$")
 RESULT_RE = re.compile(r"^- \*\*Result:\*\* (passed|failed)$")
@@ -492,10 +493,14 @@ def _git(project_dir: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def default_branch(project_dir: Path) -> str:
-    """`origin/HEAD` when known, otherwise the branch checked out in the main checkout."""
+    """`origin/HEAD` when known; else `init.defaultBranch`, `main` or `master` if it exists (local or on origin); else the current branch."""
     remote_head = _git(project_dir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
     if remote_head.returncode == 0:
         return remote_head.stdout.strip().split("/", 1)[1]
+    configured = _git(project_dir, "config", "--get", "init.defaultBranch").stdout.strip()
+    for name in dict.fromkeys(filter(None, (configured, "main", "master"))):
+        if any(_git(project_dir, "rev-parse", "--verify", "--quiet", f"{ref}/{name}").returncode == 0 for ref in ("refs/heads", "refs/remotes/origin")):
+            return name
     return _git(project_dir, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
 
 

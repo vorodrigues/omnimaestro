@@ -8,7 +8,7 @@ import yaml
 from omnimaestro import cli
 from omnimaestro.vault import (
     Criterion, FrozenFileError, LogEntry, PlanValidationError, PlanVault, Task, VaultError,
-    allocate_plan_number, init_project_vault, used_plan_numbers,
+    allocate_plan_number, default_branch, init_project_vault, used_plan_numbers,
 )
 from plan_samples import VALID_PLAN, replace_once
 
@@ -323,3 +323,22 @@ def test_first_plan_of_an_empty_repo_is_001(project):
     number = allocate_plan_number(project)
     assert number == 1
     assert PlanVault.at(project, number, "x", "with-remote").path.name == "PLAN-001-x"
+
+
+def test_card_branches_do_not_count_as_plan_numbers(project):
+    commit_plan_dir(project, "PLAN-001-default")
+    run_git(project, "branch", "omnimaestro/plan-001")
+    run_git(project, "branch", "omnimaestro/plan-001-card-01")
+    run_git(project, "branch", "omnimaestro/plan-007-card-01")  # a card branch alone never reserves a Plan number
+    assert used_plan_numbers(project) == {1}
+
+
+def test_default_branch_without_origin_head_prefers_main_over_the_current_branch(project):
+    commit_plan_dir(project, "PLAN-001-default")
+    run_git(project, "checkout", "-b", "feature")
+    assert default_branch(project) == "main"
+    run_git(project, "branch", "-m", "main", "trunk")
+    run_git(project, "config", "init.defaultBranch", "trunk")
+    assert default_branch(project) == "trunk"
+    run_git(project, "config", "--unset", "init.defaultBranch")
+    assert default_branch(project) == "feature"  # neither init.defaultBranch, main nor master exists

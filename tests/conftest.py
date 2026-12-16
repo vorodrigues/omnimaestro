@@ -67,6 +67,13 @@ def git(*args: str) -> None:
     subprocess.run(["git", "-c", "init.defaultBranch=main", *args], check=True, capture_output=True)
 
 
+@pytest.fixture(autouse=True)
+def isolated_git_config(monkeypatch):
+    """Tests never see the user's global/system git config: no identity, no init.defaultBranch, no global hooks."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     """Root with a repo with a remote (local bare), a repo without a remote and a plain folder."""

@@ -22,12 +22,19 @@ def _is_repo_root(path: Path) -> bool:
     return result.returncode == 0 and Path(result.stdout.strip()).resolve() == path.resolve()
 
 
+def _is_linked_worktree(path: Path) -> bool:
+    dirs = _git(path, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").stdout.split("\n")
+    return Path(dirs[0]).resolve() != Path(dirs[1]).resolve()
+
+
 def discover_projects(root: Path) -> list[Project]:
     """A Project is a directory directly under the Root that is a git repository with a remote."""
     projects = []
     for path in sorted(p for p in root.iterdir() if p.is_dir()):
         if not _is_repo_root(path):
             log.warning("Ignoring %s: not a git repository", path)
+        elif _is_linked_worktree(path):
+            log.warning("Ignoring %s: linked worktree of another repository", path)
         elif not _git(path, "remote").stdout.strip():
             log.warning("Ignoring %s: git repository without a remote", path)
         else:
