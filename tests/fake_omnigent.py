@@ -2,7 +2,9 @@
 
 It records every request, keeps agents/projects/sessions in memory, and lets tests script responses:
 `fake.script(method, path, status, body)` overrides a route; `fake.streams[session_id]` is the raw SSE body of its stream
-(sent on every connection, then `[DONE]`).
+(sent on every connection, then `[DONE]`). A message sent to a session becomes a user item and makes it `running`;
+`fake.reply(session_id, text)` plays the agent: it ends the turn with an assistant message, makes the session `idle`
+and queues the turn-end SSE event for the next stream connection only (`fake.once[session_id]`).
 """
 
 import hashlib
@@ -57,6 +59,7 @@ class FakeOmnigent:
         self.requests: list[Recorded] = []
         self.overrides: dict[tuple[str, str], tuple[int, object]] = {}
         self.streams: dict[str, str] = {}
+        self.once: dict[str, list[str]] = {}
         self.hosts = [{"host_id": HOST_ID, "name": "fake", "owner": "local", "status": "online", "configured_harnesses": {"native-claude": True}}]
         self.agents: dict[str, dict] = {}
         self.agent_digests: dict[str, str] = {}
@@ -68,6 +71,13 @@ class FakeOmnigent:
 
     def script(self, method: str, path: str, status: int, body) -> None:
         self.overrides[(method, path)] = (status, body)
+
+    def reply(self, session_id: str, text: str) -> None:
+        item = {"id": "item_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+        session = self.sessions[session_id]
+        session["items"] = [*session.get("items", []), item]
+        session["status"] = "idle"
+        self.once.setdefault(session_id, []).append(sse("session.status", {"status": "idle", "response_id": "resp_claude_" + uuid.uuid4().hex}))
 
     def calls(self, method: str | None = None, path: str | None = None) -> list[Recorded]:
         return [r for r in self.requests if (method is None or r.method == method) and (path is None or r.path == path)]
@@ -122,8 +132,11 @@ class FakeOmnigent:
                 session.update(request.json)
                 return 200, session
             if rest == ["items"]:
-                return 200, {"object": "list", "data": session["items"], "has_more": False}
+                return 200, {"object": "list", "data": session.get("items", []), "has_more": False}
             if rest == ["events"]:
+                message = {"id": "item_" + uuid.uuid4().hex, "type": "message", "role": "user", "content": request.json["data"]["content"]}
+                session["items"] = [*session.get("items", []), message]
+                session["status"] = "running"
                 return 200, {"queued": True, "pending_id": uuid.uuid4().hex}
             if rest[:1] == ["elicitations"] and rest[2:] == ["resolve"]:
                 pending = session["pending_elicitations"]
@@ -174,7 +187,8 @@ def make_handler(fake: FakeOmnigent):
             parts = url.path.strip("/").split("/")
             # A session's stream replays its scripted body (none by default) and ends.
             if self.command == "GET" and parts[:2] == ["v1", "sessions"] and parts[3:] == ["stream"] and (parts[2] in fake.streams or parts[2] in fake.sessions):
-                self._send(200, (fake.streams.get(parts[2], "") + "data: [DONE]\n\n").encode(), "text/event-stream")
+                once = "".join(fake.once.pop(parts[2], []))
+                self._send(200, (fake.streams.get(parts[2], "") + once + "data: [DONE]\n\n").encode(), "text/event-stream")
                 return
             status, payload = fake.handle(request)
             self._send(status, json.dumps(payload).encode(), "application/json")

@@ -3,6 +3,10 @@
 The SSE stream has no replay, so every (re)connection first reconciles with the session snapshot
 (`pending_elicitations`). Each elicitation is reported once, however often it is seen again, and
 its disappearance from the snapshot or a `response.elicitation_resolved` reports it resolved.
+
+Turn ends come from the SSE `session.status` idle event and, since that event is lost while the stream
+is down, from a (re)connection snapshot that is idle when the session was last seen busy (or never
+seen). The same turn end can therefore be reported more than once: `on_turn_end` must be idempotent.
 """
 
 from __future__ import annotations
@@ -83,6 +87,7 @@ class SessionWatcher:
                 pending.discard(eid)
                 await self._call(self.on_resolved, session_id, eid)
 
+        idle = None  # last known status: None until first seen
         while True:
             try:
                 snapshot = await self.client.get_session(session_id, include_items=False)
@@ -91,7 +96,12 @@ class SessionWatcher:
                     await resolved(eid)
                 for elicitation in live:
                     await requested(elicitation)
+                was_idle, idle = idle, snapshot.get("status") == "idle"
+                if idle and was_idle is not True and self.on_turn_end is not None:
+                    await self._call(self.on_turn_end, session_id)
                 async for event in self.client.stream(session_id):
+                    if event.event == "session.status":
+                        idle = event.data.get("status") == "idle"
                     await self._dispatch(session_id, event, requested, resolved)
             except OmnigentAPIError as error:
                 if error.status == 404:

@@ -34,7 +34,7 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
             return
         # A long-lived client on the server's loop.
         client = OmnigentClient(config.omnigent_url)
-        app.state.engine = Engine(app.state.registry, app.state.events, app.state.notifier, client, setup, tools.owners)
+        app.state.engine = Engine(app.state.registry, app.state.events, app.state.notifier, client, setup, tools.owners, app.state.config)
         await app.state.engine.start()
         try:
             yield

@@ -153,6 +153,10 @@ class OmnimaestroTools:
             current = card.generator_session_id if owner.role == GENERATOR else (card.evaluator_session_ids or [None])[-1]
         if current != session_id:
             raise ToolError(f"Session {session_id} is no longer the {owner.role} of {owner.target}")
+        # Generator tools only while executing, evaluator tools only while reviewing.
+        column = {GENERATOR: "executing", EVALUATOR: "reviewing"}.get(owner.role)
+        if column is not None and card.column != column:
+            raise ToolError(f"{owner.target} is in {card.column}; the {owner.role} tools are accepted only while the card is in {column}")
 
     def call(self, session_id: str | None, name: str, arguments: dict) -> dict:
         """Run one tool call and return its MCP CallToolResult; rejected calls change no file and publish nothing."""

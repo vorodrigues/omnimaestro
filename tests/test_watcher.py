@@ -48,6 +48,7 @@ def watch(fake, tmp_path, scenario):
 
 def test_stream_events_are_reported_once_although_every_reconnection_replays_them(fake, tmp_path):
     async def scenario(watcher, session, calls):
+        fake.sessions[session]["status"] = "running"  # turn ends come from the stream only
         fake.streams[session] = (
             sse("response.elicitation_request", {"type": "response.elicitation_request", "method": "elicitation/create", **ELICITATION})
             + sse("response.elicitation_resolved", {"type": "response.elicitation_resolved", "elicitation_id": "elicit_1", "action": "accept"})
@@ -66,6 +67,7 @@ def test_stream_events_are_reported_once_although_every_reconnection_replays_the
 
 def test_snapshot_reconciliation_reports_pending_and_vanished_elicitations(fake, tmp_path):
     async def scenario(watcher, session, calls):
+        fake.sessions[session]["status"] = "running"
         fake.sessions[session]["pending_elicitations"].append(ELICITATION)
         watcher.watch(session)
         for _ in range(100):
@@ -102,3 +104,21 @@ def test_unwatch_stops_the_requests(fake, tmp_path):
         assert len(fake.requests) == count and watcher.watching == set()
 
     watch(fake, tmp_path, scenario)
+
+
+def test_a_turn_end_missed_while_disconnected_is_reported_from_the_snapshot_once(fake, tmp_path):
+    async def scenario(watcher, session, calls):
+        fake.sessions[session]["status"] = "running"
+        watcher.watch(session)
+        await asyncio.sleep(0.1)
+        assert calls == []
+        fake.reply(session, "done")
+        fake.once.clear()  # the turn ends while no stream reports it
+        await asyncio.sleep(0.2)
+        assert calls == [("turn_end", session)]  # once, although every reconnection sees it idle
+        watcher.unwatch(session)
+        watcher.watch(session)  # watching again (e.g. after a restart) reports it again: callbacks are idempotent
+        await asyncio.sleep(0.1)
+
+    session, calls = watch(fake, tmp_path, scenario)
+    assert calls == [("turn_end", session), ("turn_end", session)]

@@ -3,6 +3,7 @@
 import asyncio
 import subprocess
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import httpx2
@@ -19,6 +20,7 @@ from omnimaestro.omnigent_client import OmnigentClient
 from omnimaestro.plan_parser import PlanValidationError
 from omnimaestro.projects import discover_projects
 from plan_samples import VALID_PLAN, replace_once
+from test_gitops import FakePullRequests
 
 PROJECT = "with-remote"
 TITLE = "Ingestão de pedidos"
@@ -70,10 +72,17 @@ def fake():
 
 
 @asynccontextmanager
-async def running(root: Path, fake: FakeOmnigent, *extra: str):
-    """The app with its lifespan (engine + session watcher) on this loop; Omnigent set up as at startup."""
+async def running(root: Path, fake: FakeOmnigent, *extra: str, prs: FakePullRequests | None = None, **config):
+    """The app with its lifespan (engine + session watcher) on this loop; Omnigent set up as at startup.
+
+    `config` overrides Config fields (tiny backoff by default); PRs always go to a fake provider (`app.state.prs`).
+    """
     projects = discover_projects(root)
     app = create_app(parse_config(["--root", str(root), "--omnigent-url", fake.url, *extra]), projects)
+    app.state.config = replace(app.state.config, **{"session_start_base_delay": 0.01, "session_start_max_delay": 0.05, **config})
+    app.state.prs = prs or FakePullRequests()
+    for git in app.state.registry.gits.values():
+        git.prs = app.state.prs
     async with OmnigentClient(fake.url) as client:
         app.state.omnigent = await register(client, projects, 6868)
     app.state.published = []
@@ -87,12 +96,16 @@ def smtp_args(sink) -> list[str]:
     return ["--smtp-host", sink.host, "--smtp-port", str(sink.port), "--smtp-from", "omnimaestro@example.com", "--smtp-to", "me@example.com"]
 
 
-async def mcp(app, session: str, name: str, content: str) -> dict:
+async def tool(app, session: str, name: str, arguments: dict) -> dict:
     """One MCP tools/call with the agent's session header, as Claude Code sends it."""
-    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {"content": content}}}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1") as http:
         response = await http.post(MCP_PATH, json=request, headers={SESSION_HEADER: session})
     return response.json()["result"]
+
+
+async def mcp(app, session: str, name: str, content: str) -> dict:
+    return await tool(app, session, name, {"content": content})
 
 
 async def until(predicate, timeout: float = 10.0) -> None:
@@ -108,6 +121,16 @@ def messages(fake: FakeOmnigent, session: str) -> list[str]:
 
 def kinds(app) -> list[str]:
     return [event.kind for event in app.state.published]
+
+
+def assignments(app, card: str, role: str = "generator") -> list[str]:
+    return [e.session for e in app.state.published if e.kind == "card_assigned" and e.card == card and e.data["role"] == role]
+
+
+async def assigned(app, card: str, role: str = "generator", n: int = 1) -> str:
+    """The n-th session assigned to `card` in `role`, once it got its first message."""
+    await until(lambda: len(assignments(app, card, role)) >= n)
+    return assignments(app, card, role)[n - 1]
 
 
 async def to_plan_review(app, fake) -> tuple:
@@ -154,16 +177,20 @@ def test_create_plan_spec_submit_approve_plan_submit_approve(project, fake, smtp
             assert (await mcp(app, planner.session_id, "plan_submit", VALID_PLAN))["isError"] is False
             assert app.state.registry.index.plans()[0]["plan_status"] == "under_review"
             await engine.approve(PROJECT, 1, "PLAN")
-            assert engine.watcher.watching == set()
-            assert kinds(app) == ["plan_created", "spec_submitted", "spec_approved", "planning_started", "plan_submitted", "plan_approved"]
+            generator = await assigned(app, "CARD-01")  # the Backlog is dispatched (Phase 8)
+            assert engine.watcher.watching == {generator}
+            assert kinds(app) == [
+                "plan_created", "spec_submitted", "spec_approved", "planning_started", "plan_submitted", "plan_approved", "card_dispatched", "card_assigned",
+            ]
             return vault, worktree
 
     vault, worktree = asyncio.run(scenario())  # the lifespan shutdown waits for the emails
 
     assert (vault.read_spec().status, vault.read_plan().status) == ("approved", "approved")
-    assert [(c.id, c.column) for c in vault.list_cards()] == [("CARD-01", "backlog"), ("CARD-02", "backlog"), ("CARD-03", "backlog")]
+    assert [(c.id, c.column) for c in vault.list_cards()] == [("CARD-01", "executing"), ("CARD-02", "backlog"), ("CARD-03", "backlog")]
     assert out(project, "log", "--format=%s", "main..omnimaestro/plan-001").splitlines() == ["PLAN-001: PLAN approved", "PLAN-001: SPEC approved"]
-    assert out(worktree, "status", "--porcelain") == ""
+    # Only the dispatched card changed since, committed at its next transition.
+    assert out(worktree, "status", "--porcelain") == f"M {vault.card_path('CARD-01').relative_to(worktree)}"
     assert [m["Subject"] for m in smtp_sink.messages] == [
         f"[Omnimaestro] {PROJECT} PLAN-001 SPEC submitted for review",
         f"[Omnimaestro] {PROJECT} PLAN-001 PLAN submitted for review",
@@ -255,17 +282,16 @@ def test_reject_leaves_no_file_worktree_or_branch_and_archives_every_session(pro
             engine = app.state.engine
             vault, specifier, planner = await to_plan_review(app, fake)
             await engine.approve(PROJECT, 1, "PLAN")
-            worktree = app.state.registry.gits[PROJECT].create_card_worktree(1, "CARD-01")
-            generator = fake.sessions[(await engine.client.create_session(agent_id="g", project_id="p", host_id="h", workspace=worktree, title="gen"))["id"]]
-            evaluator = fake.sessions[(await engine.client.create_session(agent_id="e", project_id="p", host_id="h", workspace=worktree, title="eval"))["id"]]
+            generator = await assigned(app, "CARD-01")
+            worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
+            evaluator = (await engine.client.create_session(agent_id="e", project_id="p", host_id="h", workspace=worktree, title="eval"))["id"]
 
             def assign(card):
-                card.column, card.generator_session_id = "reviewing", generator["id"]
-                card.evaluator_session_ids = ["deleted-in-omnigent", evaluator["id"]]
+                card.column, card.evaluator_session_ids = "reviewing", ["deleted-in-omnigent", evaluator]
 
             vault.update_card("CARD-01", assign)
             await engine.reject(PROJECT, 1)
-            return vault, [specifier, planner, generator["id"], evaluator["id"]], app
+            return vault, [specifier, planner, generator, evaluator], app
 
     vault, sessions, app = asyncio.run(scenario())
 
@@ -284,6 +310,7 @@ def test_without_vault_versioning_the_vault_stays_in_the_main_checkout(project, 
         async with running(project.parent, fake, "--no-vault-versioning") as app:
             vault, *_ = await to_plan_review(app, fake)
             await app.state.engine.approve(PROJECT, 1, "PLAN")
+            await assigned(app, "CARD-01")
             assert vault.path.parent == project / ".omnimaestro" / "plans"
             assert fake.sessions[vault.read_spec().session_id]["workspace"] == str(app.state.registry.gits[PROJECT].plan_worktree(1).resolve())
             assert out(project, "rev-list", "--count", "main..omnimaestro/plan-001") == "0"
@@ -304,14 +331,14 @@ def test_chat_goes_to_the_current_session_of_the_card(project, fake):
             engine = app.state.engine
             vault, specifier, planner = await to_plan_review(app, fake)
             await engine.approve(PROJECT, 1, "PLAN")
+            generator = await assigned(app, "CARD-01")
             with pytest.raises(EngineError, match="no agent session"):
-                await engine.chat(PROJECT, 1, "CARD-01", "hello")
-            fake.sessions.update({sid: {"id": sid} for sid in ("gen-1", "gen-2", "eval-1", "eval-2")})
-            vault.update_card("CARD-01", lambda card: setattr(card, "generator_session_id", "gen-1"))
+                await engine.chat(PROJECT, 1, "CARD-02", "hello")
+            fake.sessions.update({sid: {"id": sid} for sid in ("gen-2", "eval-1", "eval-2")})
             vault.update_card("CARD-02", lambda card: [setattr(card, "column", "reviewing"), setattr(card, "generator_session_id", "gen-2"),
                                                       setattr(card, "evaluator_session_ids", ["eval-1", "eval-2"])])
             sent = [await engine.chat(PROJECT, 1, card, f"to {card}") for card in ("SPEC", "PLAN", "CARD-01", "CARD-02")]
-            assert sent == [specifier, planner, "gen-1", "eval-2"]
+            assert sent == [specifier, planner, generator, "eval-2"]
             assert messages(fake, specifier)[-1] == "to SPEC" and messages(fake, planner)[-1] == "to PLAN"
             with pytest.raises(EngineError, match="Empty"):
                 await engine.chat(PROJECT, 1, "SPEC", "  ")
@@ -363,10 +390,7 @@ def test_card_sessions_use_the_same_question_flow_for_tool_approvals(project, fa
             engine = app.state.engine
             vault, *_ = await to_plan_review(app, fake)
             await engine.approve(PROJECT, 1, "PLAN")
-            worktree = app.state.registry.gits[PROJECT].create_card_worktree(1, "CARD-01")
-            generator = (await engine.client.create_session(agent_id="g", project_id="p", host_id="h", workspace=worktree, title="gen"))["id"]
-            vault.update_card("CARD-01", lambda card: [setattr(card, "column", "executing"), setattr(card, "generator_session_id", generator)])
-            engine.watcher.watch(generator)  # Phase 8 starts the card sessions
+            generator = await assigned(app, "CARD-01")
             fake.sessions[generator]["pending_elicitations"].append(APPROVAL)
 
             await until(lambda: vault.read_card("CARD-01").attention == "question")

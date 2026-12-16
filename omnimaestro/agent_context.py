@@ -1,8 +1,9 @@
-"""Deterministic first message of each agent session, assembled from the vault files (no LLM).
+"""Deterministic messages to the agent sessions, assembled from the vault files (no LLM).
 
-Every agent gets the Project's guidelines and wikis (read from the main checkout). The generator and
+The first message of each session: every agent gets the Project's guidelines and wikis (read from the main checkout). The generator and
 the evaluator also get the SPEC, the Patterns of the PLAN and their card; the evaluator gets the card
-definition only, so nothing produced by the generator session reaches it.
+definition only, so nothing produced by the generator session reaches it. The follow-up messages to the
+generator session (rejection, merge conflict, Retry) carry only what changed, since the session has the rest.
 """
 
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 from omnimaestro.gitops import card_branch, plan_branch
 from omnimaestro.plan_parser import parse_plan
 from omnimaestro.projects import Project
-from omnimaestro.vault import VAULT_DIR, Card, PlanVault
+from omnimaestro.vault import MAX_ITERATIONS, VAULT_DIR, Card, Criterion, PlanVault
 
 
 def _file(label: str, text: str) -> str:
@@ -109,3 +110,58 @@ def evaluator_message(project: Project, plan: PlanVault, card_id: str, workspace
     sections.append(("Card", _file(plan.card_path(card_id).name, _card_definition(card))))
     start = f"Evaluate {card.id}: record each criterion with card_set_criterion, then end with the final JSON verdict."
     return _message("EVALUATOR", identifiers, project, sections, start)
+
+
+def _indent(text: str, prefix: str = "    ") -> str:
+    return text.strip().replace("\n", "\n" + prefix)
+
+
+def _next_iteration(card: Card) -> str:
+    return f"iteration {card.iteration + 1} of at most {MAX_ITERATIONS}"
+
+
+def rejection_message(card: Card, failed: list[Criterion], summary: str) -> str:
+    """The failed success criteria of a rejected evaluation, as instructions to the generator session."""
+    lines = [
+        f"# Omnimaestro: {card.id} rejected ({_next_iteration(card)})",
+        "",
+        "The evaluator rejected the card. Fix every failed success criterion below, commit, call card_submit again and end the turn with the final JSON.",
+        "",
+        "## Failed success criteria",
+        "",
+    ]
+    for criterion in failed:
+        lines += [f"- {criterion.id}: {_indent(criterion.text, '  ')}", f"  - Evidence: {_indent(criterion.evidence or '(none)')}"]
+    if not failed:
+        lines.append("(no criterion was marked failed; see the evaluator summary)")
+    lines += ["", "## Evaluator summary", "", summary.strip() or "(none)"]
+    return "\n".join(lines) + "\n"
+
+
+def rebase_message(plan: PlanVault, card: Card, conflicts: tuple[str, ...]) -> str:
+    """The merge of an approved card conflicted: rebase instructions to the generator session."""
+    card_ref, plan_ref = card_branch(plan.number, card.id), plan_branch(plan.number)
+    lines = [
+        f"# Omnimaestro: {card.id} merge conflict ({_next_iteration(card)})",
+        "",
+        f"The evaluator approved {card.id}, but merging the card branch `{card_ref}` into the Plan branch `{plan_ref}` conflicts in these files:",
+        "",
+        *(f"- {path}" for path in conflicts),
+        "",
+        f"Rebase the card branch onto the Plan branch (`git rebase {plan_ref}`) and resolve the conflicts, keeping the intent of both sides. "
+        "Then run the checks of the success criteria again, make sure everything is committed, call card_submit again and end the turn with the final JSON.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def retry_message(card: Card, instructions: str | None) -> str:
+    """A blocked card retried by the user, with the user's optional instructions."""
+    lines = [
+        f"# Omnimaestro: {card.id} retried",
+        "",
+        f"{card.id} was blocked and the user retried it. Execute the card again from its current state: complete what is missing, "
+        "commit, call card_submit and end the turn with the final JSON.",
+    ]
+    if instructions and instructions.strip():
+        lines += ["", "## Instructions from the user", "", instructions.strip()]
+    return "\n".join(lines) + "\n"

@@ -21,3 +21,12 @@ class Config:
     max_concurrent_agents: int
     vault_versioning: bool
     smtp: SmtpConfig
+    # Engine robustness (Symphony-style); not startup options. Durations in seconds.
+    # A failed session start is retried after min(base * factor ** (attempt - 1), max) until the attempts run out.
+    session_start_attempts: int = 5
+    session_start_base_delay: float = 10.0
+    session_start_backoff_factor: float = 2.0
+    session_start_max_delay: float = 300.0
+    # A card that stays longer than this in a stage (without a pending question) is blocked.
+    executing_timeout: float = 4 * 3600.0
+    reviewing_timeout: float = 3600.0

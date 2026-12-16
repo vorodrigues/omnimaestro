@@ -107,8 +107,9 @@ def _render_item(prefix: str, text: str, indent: str = "  ") -> list[str]:
 class Document:
     """SPEC.md or PLAN.md: frontmatter (status, session_id, updated_at) and a verbatim markdown body.
 
-    Additive, optional frontmatter (omitted while at its default): `title` (the Plan title, SPEC.md only),
-    `attention` (as on cards) and `question` (the pending agent question, see `Card.question`).
+    Additive, optional frontmatter (omitted while at its default): `title` and `description` (the Plan title and
+    initial description, SPEC.md only), `attention` (as on cards) and `question` (the pending agent question,
+    see `Card.question`).
     """
 
     status: str
@@ -118,6 +119,7 @@ class Document:
     title: str | None = None
     attention: str = "none"
     question: dict | None = None
+    description: str | None = None
 
 
 def _read_document(path: Path) -> Document:
@@ -126,6 +128,7 @@ def _read_document(path: Path) -> Document:
         document = Document(
             status=meta["status"], session_id=meta["session_id"], updated_at=meta["updated_at"], body=body,
             title=meta.get("title"), attention=meta.get("attention", "none"), question=meta.get("question"),
+            description=meta.get("description"),
         )
     except KeyError as missing:
         raise VaultError(f"{path}: missing frontmatter field {missing}") from None
@@ -134,17 +137,17 @@ def _read_document(path: Path) -> Document:
     return document
 
 
-def _optional_meta(title: str | None, attention: str, question: dict | None) -> dict:
-    return ({"title": title} if title is not None else {}) | ({"attention": attention} if attention != "none" else {}) | (
-        {"question": question} if question is not None else {}
-    )
+def _optional_meta(title: str | None, attention: str, question: dict | None, description: str | None = None) -> dict:
+    return ({"title": title} if title is not None else {}) | ({"description": description} if description is not None else {}) | (
+        {"attention": attention} if attention != "none" else {}
+    ) | ({"question": question} if question is not None else {})
 
 
 def _write_document(path: Path, document: Document) -> None:
     _check(path, "status", document.status, DOC_STATUSES)
     _check(path, "attention", document.attention, ATTENTIONS)
     meta = {"status": document.status, "session_id": document.session_id, "updated_at": document.updated_at}
-    meta |= _optional_meta(document.title, document.attention, document.question)
+    meta |= _optional_meta(document.title, document.attention, document.question, document.description)
     _atomic_write(path, _dump(meta, document.body))
 
 
@@ -358,12 +361,12 @@ class PlanVault:
         plan = self.read_plan()
         return "execution" if plan is not None and plan.status == "approved" else "planning"
 
-    def create(self, session_id: str | None = None, title: str | None = None) -> Document:
-        """Create the Plan directory with its SPEC.md (`under_development`, empty body, the Plan title)."""
+    def create(self, session_id: str | None = None, title: str | None = None, description: str | None = None) -> Document:
+        """Create the Plan directory with its SPEC.md (`under_development`, empty body, the Plan title and description)."""
         with _LOCK:
             if self.path.exists():
                 raise VaultError(f"{self.id}: {self.path} already exists")
-            document = Document("under_development", session_id, now(), "", title=title)
+            document = Document("under_development", session_id, now(), "", title=title, description=description)
             _write_document(self.spec_path, document)
             self._sync()
             return document

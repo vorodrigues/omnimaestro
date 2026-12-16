@@ -51,7 +51,7 @@ def env(tmp_path):
     planning.write_plan(session_id="plan-2")
     executing_plan(
         alpha, 3, "alpha",
-        CARD_01={"column": "executing", "generator_session_id": "gen-1"},
+        CARD_01={"column": "executing", "generator_session_id": "gen-1", "evaluator_session_ids": ["eval-1"]},  # back from a rejection
         CARD_02={"column": "reviewing", "generator_session_id": "gen-2", "evaluator_session_ids": ["eval-old", "eval-2"]},
         CARD_03={"column": "done", "generator_session_id": "gen-3"},
     )
@@ -291,7 +291,12 @@ def test_card_submit_records_the_generator_summary_without_moving_the_card(env):
         ("eval-2", "card_set_criterion", {"card_id": "CARD-02", "criterion_id": "C1", "result": "maybe", "evidence": "ok"}, "invalid result 'maybe'"),
         ("eval-2", "card_set_criterion", {"card_id": "CARD-02", "criterion_id": "C9", "result": "passed", "evidence": "ok"}, "unknown criterion C9"),
         ("eval-2", "card_set_criterion", {"card_id": "CARD-02", "criterion_id": "C1", "result": "passed", "evidence": " "}, "evidence is required"),
-        ("gen-3", "card_submit", {"card_id": "CARD-03", "summary": "late"}, "Done and frozen"),
+        ("gen-3", "card_submit", {"card_id": "CARD-03", "summary": "late"}, "CARD-03 is in done; the generator tools are accepted only while the card is in executing"),
+        # Column-scoped tools: the generator only while executing, the evaluator only while reviewing.
+        ("gen-2", "card_check_task", {"card_id": "CARD-02", "task_id": "T1"}, "CARD-02 is in reviewing; the generator tools are accepted only while the card is in executing"),
+        ("gen-2", "card_submit", {"card_id": "CARD-02", "summary": "late"}, "CARD-02 is in reviewing; the generator tools are accepted only while the card is in executing"),
+        ("eval-1", "card_set_criterion", {"card_id": "CARD-01", "criterion_id": "C1", "result": "passed", "evidence": "ok"},
+         "CARD-01 is in executing; the evaluator tools are accepted only while the card is in reviewing"),
         ("gen-1", "card_submit", {"card_id": "CARD-01"}, "summary is required"),
         ("gen-1", "card_submit", {"card_id": "CARD-01", "summary": "s", "extra": "x"}, "Unexpected argument(s) extra"),
     ],
