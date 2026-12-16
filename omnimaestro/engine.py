@@ -5,7 +5,7 @@ state change is published on the EventBus. Kinds: plan_created, specifier_restar
 planning_started, plan_approved, regenerated, plan_rejected, question_asked, question_answered,
 question_resolved; card_dispatched, card_assigned (a new generator/evaluator session, `role`), card_reviewing,
 card_rejected, card_merge_conflict, card_done, card_blocked (`reason`), card_retried, plan_published (`url`)
-and plan_publish_failed (`error`).
+and plan_publish_failed (`error`, `attempt`).
 
 Active agent sessions (the `max_concurrent_agents` budget) are the sessions Omnimaestro is waiting on,
 derived from the files: the generator of each card in Executing and the evaluator of each card in Reviewing
@@ -21,7 +21,8 @@ conflict); the third one blocks the card.
 Only the current agent output moves a card, also across restarts: the current review's evaluator is the one
 appended since the card entered Reviewing (`Card.review_start`), a review whose verdict is in the log is
 over, and a generator final JSON counts only once the instructions owed to its session
-(`Card.pending_message`) were delivered and only if it is still the session's latest message.
+(`Card.pending_message`) were delivered and only if it is still the session's latest message. A recorded
+session without any message yet (stopped before its first one) still gets its full first message.
 """
 
 from __future__ import annotations
@@ -127,6 +128,11 @@ def _pr_body(vault: PlanVault, spec: Document, cards: list[Card]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _briefed(snapshot: dict) -> bool:
+    """The session got its first message: it has a message item or a queued input."""
+    return bool(snapshot.get("pending_inputs")) or any(item.get("type") == "message" for item in snapshot.get("items") or [])
+
+
 def _verdict_recorded(card: Card) -> bool:
     """The current review is over: its evaluator verdict is the latest entry of the iteration log."""
     return bool(card.log) and card.log[-1].kind == "evaluator"
@@ -225,9 +231,14 @@ class Engine:
         """
         for plan in self.registry.index.plans():
             self._reconcile_plan(plan)
-        for row in self.registry.index.cards():
+        cards = self.registry.index.cards()
+        for row in cards:
             if row["column"] in ACTIVE_COLUMNS and row["attention"] != "blocked":
                 await self._reconcile_card(row)
+        for plan in self.registry.index.plans():  # a Plan whose PR was never opened (failure or stop)
+            own = [c for c in cards if (c["project"], c["plan_number"]) == (plan["project"], plan["number"])]
+            if plan["stage"] == "execution" and own and all(c["column"] == "done" for c in own):
+                self._spawn(self._publish_plan(plan["project"], plan["number"]))
         await self.dispatch()
 
     async def close(self) -> None:
@@ -262,9 +273,14 @@ class Engine:
             except OmnigentError as error:
                 if attempt == attempts:
                     raise SessionStartError(f"The {agent} session could not be started after {attempts} attempts: {error}") from error
-                delay = min(self.config.session_start_base_delay * self.config.session_start_backoff_factor ** (attempt - 1), self.config.session_start_max_delay)
+                delay = self._backoff(attempt)
                 log.warning("Starting the %s session %r failed (attempt %d of %d), retrying in %gs: %s", agent, title, attempt, attempts, delay, error)
                 await asyncio.sleep(delay)
+
+    def _backoff(self, attempt: int) -> float:
+        """Delay after the failed `attempt` (Symphony): min(base * factor ** (attempt - 1), max)."""
+        config = self.config
+        return min(config.session_start_base_delay * config.session_start_backoff_factor ** (attempt - 1), config.session_start_max_delay)
 
     def _spawn(self, coro: Awaitable) -> None:
         task = asyncio.create_task(coro)
@@ -290,19 +306,17 @@ class Engine:
 
         self._spawn(run())
 
-    async def _live(self, session: str, workspace: Path) -> bool:
-        """The session exists, is not archived and has (or got, relaunched) an online runner."""
+    async def _live(self, session: str, workspace: Path) -> dict | None:
+        """Snapshot (with items) of the session if it exists, is not archived and has (or got, relaunched) an online runner."""
         try:
-            snapshot = await self.client.get_session(session, include_items=False)
+            snapshot = await self.client.get_session(session)
         except OmnigentAPIError as error:
             if error.status == 404:
-                return False
+                return None
             raise
-        if snapshot.get("archived"):
-            return False
-        if snapshot.get("runner_online") is False:
-            return await self._relaunch(session, workspace)
-        return True
+        if snapshot.get("archived") or (snapshot.get("runner_online") is False and not await self._relaunch(session, workspace)):
+            return None
+        return snapshot
 
     async def _relaunch(self, session: str, workspace: Path) -> bool:
         if not workspace.is_dir():
@@ -571,7 +585,7 @@ class Engine:
         spec = await asyncio.to_thread(vault.read_spec)
         await self._start_planning(project, vault, spec.title or vault.slug)
 
-    async def _reconcile_card(self, row: dict) -> None:
+    async def _reconcile_card(self, row: dict, attempt: int = 1) -> None:
         key = (row["project"], row["plan_number"], row["id"])
         if key in self._starting:
             return
@@ -580,24 +594,36 @@ class Engine:
         if column == "reviewing" and _verdict_recorded(card):  # approved; stopped before the merge
             self._start_once(key, partial(self._card_job, key, partial(self._merge, key)))
             return
-        # Owed instructions are (re)sent; a review without its evaluator gets a new one, never the previous one.
-        session = (None if card.pending_message else card.generator_session_id) if column == "executing" else card.current_evaluator
+        # A review without its evaluator gets a new one, never the previous one; owed messages are (re)sent.
+        executing = column == "executing"
+        session = card.generator_session_id if executing else card.current_evaluator
+        role = GENERATOR_ROLE if executing else EVALUATOR_ROLE
         workspace = self.registry.gits[key[0]].card_worktree(key[1], key[2])
         try:
-            live = bool(session) and await self._live(session, workspace)
+            snapshot = session and await self._live(session, workspace)
         except OmnigentError as error:
-            log.warning("%s PLAN-%03d %s: checking session %s failed, not reconciled: %s", *key, session, error)
+            # Keep the card protected (watched, timed) and check again later.
+            delay = self._backoff(attempt)
+            log.warning("%s PLAN-%03d %s: checking session %s failed, checking again in %gs: %s", *key, session, delay, error)
+            self.watcher.watch(session)
+            self._arm(key, column)
+            if attempt < self.config.session_start_attempts:
+                self._spawn(self._reconcile_later(row, attempt + 1, delay))
             return
-        if live:
+        if snapshot and _briefed(snapshot) and not (executing and card.pending_message):
             self.watcher.watch(session)
             self._arm(key, column)
             return
-        if column == "executing" and card.pending_message:
-            log.info("%s PLAN-%03d %s has instructions its generator never received; delivering them", *key)
+        if snapshot:
+            log.info("%s PLAN-%03d %s has a message its %s session never received; delivering it", *key, role)
         else:
             log.info("%s PLAN-%03d %s is in %s without a live session; redispatching it", *key, column)
         work = self._send_generator if column == "executing" else self._start_evaluator
         self._start_once(key, partial(self._card_job, key, partial(work, key)))
+
+    async def _reconcile_later(self, row: dict, attempt: int, delay: float) -> None:
+        await asyncio.sleep(delay)
+        await self._reconcile_card(row, attempt)
 
     # --- Dispatch (Backlog -> Executing) ----------------------------------------
 
@@ -662,44 +688,50 @@ class Engine:
             await self._block(key, str(error))
 
     async def _send_generator(self, key: CardKey) -> None:
-        """Deliver the card's `pending_message` to its generator session (then clear it); without a live session,
-        start a new one (full context + the pending message)."""
+        """Deliver the card's `pending_message` to its generator session (then clear it). A session that never got
+        its first message gets the full context first; without a live session, a new one is started."""
         project, number, card_id = key
         vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
         worktree = await asyncio.to_thread(git.create_card_worktree, number, card_id)
         card = await asyncio.to_thread(vault.read_card, card_id)
         session, text = card.generator_session_id, card.pending_message
-        if session and await self._live(session, worktree):
-            self.watcher.watch(session)
-            if text:
-                await self.client.send_message(session, text)
-                await asyncio.to_thread(vault.update_card, card_id, _set(pending_message=None))
-        else:
+        snapshot = session and await self._live(session, worktree)
+        if not snapshot:
             session = await self._start_session(project, agents.GENERATOR, worktree, f"{project} {vault.id} {card_id}: {card.title}")
-            # Written before the first message: the agent's MCP calls are authorized from the files. A new session
-            # has no stale output, and its first message (with the card file) carries the pending message.
-            update = _set(generator_session_id=session, branch=card_branch(number, card_id), pending_message=None)
-            await asyncio.to_thread(vault.update_card, card_id, update)
-            self.watcher.watch(session)
+            # Written before the first message: the agent's MCP calls are authorized from the files.
+            await asyncio.to_thread(vault.update_card, card_id, _set(generator_session_id=session, branch=card_branch(number, card_id)))
+            snapshot = {}
+        self.watcher.watch(session)
+        if not _briefed(snapshot):
             first = await asyncio.to_thread(generator_message, self._project(project), vault, card_id, worktree)
             await self.client.send_message(session, first + (f"\n{text}" if text else ""))
             self._publish("card_assigned", project, number, card_id, session, role=GENERATOR_ROLE)
+        elif text:
+            await self.client.send_message(session, text)
+        if text:
+            await asyncio.to_thread(vault.update_card, card_id, _set(pending_message=None))
         self._arm(key, "executing")
 
     async def _start_evaluator(self, key: CardKey) -> None:
-        """A new evaluator session for the card, appended to `evaluator_session_ids` before its first message."""
+        """Brief the current review's evaluator: a live one that never got its first message, else a new session,
+        appended to `evaluator_session_ids` before its first message."""
         project, number, card_id = key
         vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
         worktree = await asyncio.to_thread(git.create_card_worktree, number, card_id)
         card = await asyncio.to_thread(vault.read_card, card_id)
-        title = f"{project} {vault.id} {card_id} review {len(card.evaluator_session_ids) + 1}: {card.title}"
-        session = await self._start_session(project, agents.EVALUATOR, worktree, title)
-        for previous in card.evaluator_session_ids:
-            self.watcher.unwatch(previous)
-        await asyncio.to_thread(vault.update_card, card_id, lambda c: c.evaluator_session_ids.append(session))
+        session = card.current_evaluator
+        snapshot = session and await self._live(session, worktree)
+        if not snapshot:
+            title = f"{project} {vault.id} {card_id} review {len(card.evaluator_session_ids) + 1}: {card.title}"
+            session = await self._start_session(project, agents.EVALUATOR, worktree, title)
+            for previous in card.evaluator_session_ids:
+                self.watcher.unwatch(previous)
+            await asyncio.to_thread(vault.update_card, card_id, lambda c: c.evaluator_session_ids.append(session))
+            snapshot = {}
         self.watcher.watch(session)
-        await self.client.send_message(session, await asyncio.to_thread(evaluator_message, self._project(project), vault, card_id, worktree))
-        self._publish("card_assigned", project, number, card_id, session, role=EVALUATOR_ROLE)
+        if not _briefed(snapshot):
+            await self.client.send_message(session, await asyncio.to_thread(evaluator_message, self._project(project), vault, card_id, worktree))
+            self._publish("card_assigned", project, number, card_id, session, role=EVALUATOR_ROLE)
         self._arm(key, "reviewing")
 
     async def _on_turn_end(self, session_id: str) -> None:
@@ -859,7 +891,7 @@ class Engine:
             self.watcher.unwatch(session)
         self.notifier.card_done(project, number, card)
         self._publish("card_done", project, number, card_id, commit=merge.commit)
-        await self._publish_plan_when_done(project, number)
+        self._spawn(self._publish_plan(project, number))
         await self.dispatch()
 
     async def _block(self, key: CardKey, reason: str) -> None:
@@ -885,20 +917,34 @@ class Engine:
         self._publish("card_blocked", project, number, card_id, reason=reason)
         await self.dispatch()
 
-    async def _publish_plan_when_done(self, project: str, number: int) -> None:
-        """With every card in Done: push the Plan branch and open its PR (idempotent)."""
-        vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
-        cards = await asyncio.to_thread(vault.list_cards)
-        if not cards or any(card.column != "done" for card in cards):
-            return
-        spec = await asyncio.to_thread(vault.read_spec)
-        try:
-            url = await asyncio.to_thread(git.publish_plan, number, f"{vault.id}: {spec.title or vault.slug}", _pr_body(vault, spec, cards))
-        except GitError as error:
-            log.error("%s %s: publishing the Plan failed: %s", project, vault.id, error)
-            self._publish("plan_publish_failed", project, number, None, error=str(error))
-            return
-        self._publish("plan_published", project, number, None, url=url)
+    async def _publish_plan(self, project: str, number: int) -> None:
+        """With every card in Done: push the Plan branch and open its PR, retried with backoff (and at startup)."""
+        attempts = self.config.session_start_attempts
+        for attempt in range(1, attempts + 1):
+            if await self._try_publish(project, number, attempt, attempts):
+                return
+            if attempt < attempts:
+                await asyncio.sleep(self._backoff(attempt))
+
+    async def _try_publish(self, project: str, number: int, attempt: int, attempts: int) -> bool:
+        """One publish attempt; True unless it failed. A Plan with a recorded PR (`PR.md`) is never published again."""
+        async with self._lock((project, number, "PR")):
+            vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
+            if await asyncio.to_thread(vault.pull_request):
+                return True
+            cards = await asyncio.to_thread(vault.list_cards)
+            if not cards or any(card.column != "done" for card in cards):
+                return True
+            spec = await asyncio.to_thread(vault.read_spec)
+            try:
+                url = await asyncio.to_thread(git.publish_plan, number, f"{vault.id}: {spec.title or vault.slug}", _pr_body(vault, spec, cards))
+            except GitError as error:
+                log.error("%s %s: publishing the Plan failed (attempt %d of %d): %s", project, vault.id, attempt, attempts, error)
+                self._publish("plan_publish_failed", project, number, None, error=str(error), attempt=attempt)
+                return False
+            await asyncio.to_thread(vault.record_pull_request, url)
+            self._publish("plan_published", project, number, None, url=url)
+            return True
 
     # --- Stage timeouts ----------------------------------------------------------
 

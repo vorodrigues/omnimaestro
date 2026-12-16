@@ -210,6 +210,7 @@ class Card:
         return ids[-1] if len(ids) > (self.review_start or 0) else None
 
 
+ENGINE_FIELDS = ("review_start", "pending_message")  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
 
 
@@ -248,8 +249,14 @@ def _render_card(card: Card) -> str:
         label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
         lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
     meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | _optional_meta(None, "none", card.question)
-    meta |= {name: getattr(card, name) for name in ("review_start", "pending_message") if getattr(card, name) is not None}
+    meta |= {name: getattr(card, name) for name in ENGINE_FIELDS if getattr(card, name) is not None}
     return _dump(meta, "\n".join(lines).rstrip("\n") + "\n")
+
+
+def agent_view(path: Path) -> str:
+    """A card file as the agents see it: without the engine bookkeeping fields."""
+    meta, body = _load(path)
+    return _dump({name: value for name, value in meta.items() if name not in ENGINE_FIELDS}, body)
 
 
 def _card_sections(path: Path, body: str) -> tuple[re.Match, dict[str, list[str]]]:
@@ -363,6 +370,18 @@ class PlanVault:
     @property
     def cards_dir(self) -> Path:
         return self.path / "cards"
+
+    @property
+    def pr_path(self) -> Path:
+        """Optional `PR.md`: the Plan's pull request, written once it is opened."""
+        return self.path / "PR.md"
+
+    def pull_request(self) -> str | None:
+        return _load(self.pr_path)[0].get("url") if self.pr_path.is_file() else None
+
+    def record_pull_request(self, url: str) -> None:
+        with _LOCK:
+            _atomic_write(self.pr_path, _dump({"url": url, "published_at": now()}, f"# {self.id} pull request\n\n{url}\n"))
 
     def _sync(self) -> None:
         if self.index is not None:

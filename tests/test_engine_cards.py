@@ -3,15 +3,17 @@
 import asyncio
 import json
 import logging
+import re
 import subprocess
 
 import pytest
 
 from fake_omnigent import HOST_ID
-from omnimaestro.agent_context import generator_message, planner_message, rebase_message, rejection_message, retry_message, specifier_message
+from omnimaestro.agent_context import evaluator_message, generator_message, planner_message, rebase_message, rejection_message, retry_message, specifier_message
 from omnimaestro.agents import EVALUATOR, GENERATOR
 from omnimaestro.engine import EngineError, SessionStartError, _set, parse_final_json
 from omnimaestro.vault import LogEntry
+from test_gitops import FakePullRequests
 from test_engine import (  # noqa: F401 (fixtures)
     DESCRIPTION, PROJECT, SPEC_BODY, TITLE, assigned, fake, kinds, mcp, messages, out, project, running, smtp_args, tool, until,
 )
@@ -399,7 +401,8 @@ def test_with_every_card_done_the_plan_is_pushed_to_the_bare_remote_and_exactly_
         "Opened by Omnimaestro: every card was approved by its evaluator and merged into this branch.\n"
     )
     assert [e.data for e in app.state.published if e.kind == "plan_published"] == [{"url": "https://example.test/pr/1"}]
-    assert out(vault.path, "status", "--porcelain") == ""
+    assert vault.pull_request() == "https://example.test/pr/1"  # recorded: never published again
+    assert out(vault.path, "status", "--porcelain") == f"?? {vault.pr_path.relative_to(app.state.registry.gits[PROJECT].plan_worktree(1))}"
 
 
 # --- Failures: backoff, timeouts --------------------------------------------------
@@ -439,7 +442,9 @@ def test_session_start_failures_back_off_exponentially_then_block_and_retry_star
             card = vault.read_card("CARD-01")
             worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
             first = generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)
-            assert messages(fake, generator) == [first + "\n" + retry_message(card, None)]
+            # The pending message is cleared after the send: only `updated_at` of the embedded card may differ.
+            unstamped = lambda text: re.sub(r"updated_at: .*", "updated_at: -", text)  # noqa: E731
+            assert list(map(unstamped, messages(fake, generator))) == [unstamped(first + "\n" + retry_message(card, None))]
             assert (card.column, card.attention, card.generator_session_id) == ("executing", "none", generator)
 
     asyncio.run(scenario())
@@ -671,7 +676,7 @@ def test_a_restart_before_the_rejection_reached_the_generator_delivers_it_and_ig
 
     asyncio.run(second_run())
     assert len(fake.calls("POST", "/v1/sessions")) == sessions + 1  # only the new evaluator
-    assert "has instructions its generator never received; delivering them" in caplog.text
+    assert "has a message its generator session never received; delivering it" in caplog.text
 
 
 def test_a_restart_after_an_approved_verdict_and_before_the_merge_merges_without_a_second_verdict(project, fake):
@@ -701,3 +706,158 @@ def test_a_restart_after_an_approved_verdict_and_before_the_merge_merges_without
 
     asyncio.run(second_run())
     assert out(project, "log", "-1", "--format=%s", "omnimaestro/plan-001") == "PLAN-001: CARD-01 done"
+
+
+def hang_first_messages(app, fake, agent: str) -> None:
+    """Sends to `agent` sessions hang until the app stops: it stops between recording a session and its first message."""
+    client, agent_id = app.state.engine.client, app.state.omnigent.agent_ids[agent]
+    send = client.send_message
+
+    async def hanging(session, text):
+        if fake.sessions[session]["agent_id"] == agent_id:
+            await asyncio.Event().wait()
+        return await send(session, text)
+
+    client.send_message = hanging
+
+
+def test_a_restart_between_recording_the_generator_and_its_first_message_delivers_the_full_first_message_once(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            hang_first_messages(app, fake, GENERATOR)
+            vault = await to_backlog(app, fake)
+            await until(lambda: all(vault.read_card(card).generator_session_id for card in ("CARD-01", "CARD-03")))
+            return vault, vault.read_card("CARD-01").generator_session_id
+
+    vault, generator = asyncio.run(first_run())
+    assert messages(fake, generator) == []
+    sessions = len(fake.calls("POST", "/v1/sessions"))
+
+    async def second_run():
+        async with running(project.parent, fake) as app:
+            assert await assigned(app, "CARD-01") == generator
+            await asyncio.sleep(0.2)
+            worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
+            assert messages(fake, generator) == [generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)]
+            assert len(fake.calls("POST", "/v1/sessions")) == sessions  # the recorded session is kept
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+            assert vault.read_card("CARD-01").column == "reviewing"
+
+    asyncio.run(second_run())
+
+
+def test_a_restart_between_recording_the_evaluator_and_its_first_message_delivers_the_full_first_message_once(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            hang_first_messages(app, fake, EVALUATOR)
+            await generate(app, fake, vault, "CARD-01")
+            await until(lambda: vault.read_card("CARD-01").current_evaluator is not None)
+            return vault, vault.read_card("CARD-01").current_evaluator
+
+    vault, evaluator = asyncio.run(first_run())
+    assert messages(fake, evaluator) == []
+    sessions = len(fake.calls("POST", "/v1/sessions"))
+
+    async def second_run():
+        async with running(project.parent, fake) as app:
+            assert await assigned(app, "CARD-01", "evaluator") == evaluator
+            await asyncio.sleep(0.2)
+            worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
+            assert messages(fake, evaluator) == [evaluator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)]
+            assert len(fake.calls("POST", "/v1/sessions")) == sessions
+            await evaluate(app, fake, vault, "CARD-01", "approved")
+            await until(lambda: vault.read_card("CARD-01").column == "done")
+            assert vault.read_card("CARD-01").evaluator_session_ids == [evaluator]
+
+    asyncio.run(second_run())
+
+
+async def all_done_without_remote(app, fake, remote) -> None:
+    """Run the DAG Plan to Done with the remote unavailable when the last card finishes."""
+    vault = await to_backlog(app, fake)
+    await assigned(app, "CARD-01")
+    await assigned(app, "CARD-03")
+    await finish(app, fake, vault, "CARD-01")
+    await finish(app, fake, vault, "CARD-03")
+    await assigned(app, "CARD-02")
+    remote.rename(remote.with_suffix(".off"))
+    await finish(app, fake, vault, "CARD-02")
+    await until(lambda: "plan_publish_failed" in kinds(app))
+
+
+def assert_published_once(project, remote, prs) -> None:
+    local = out(project, "rev-parse", "omnimaestro/plan-001")
+    assert subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "omnimaestro/plan-001"], capture_output=True, text=True).stdout.strip() == local
+    assert [pr["head"] for pr in prs.created] == ["omnimaestro/plan-001"]
+
+
+def test_a_failed_plan_publish_is_retried_with_backoff(project, fake):
+    remote, prs = project.parent.parent / "remote.git", FakePullRequests()
+
+    async def scenario():
+        async with running(project.parent, fake, prs=prs, session_start_base_delay=0.3, session_start_max_delay=0.3) as app:
+            await all_done_without_remote(app, fake, remote)
+            assert prs.created == []
+            remote.with_suffix(".off").rename(remote)  # the remote is back before the next attempt
+            await until(lambda: "plan_published" in kinds(app))
+            assert [e.data["attempt"] for e in app.state.published if e.kind == "plan_publish_failed"] == [1]
+
+    asyncio.run(scenario())
+    assert_published_once(project, remote, prs)
+
+
+def test_a_plan_whose_publish_failed_is_published_at_the_next_startup_once(project, fake):
+    remote, prs = project.parent.parent / "remote.git", FakePullRequests()
+
+    async def first_run():
+        async with running(project.parent, fake, prs=prs) as app:
+            await all_done_without_remote(app, fake, remote)
+
+    asyncio.run(first_run())
+    remote.with_suffix(".off").rename(remote)
+    assert prs.created == []
+
+    async def restart():
+        async with running(project.parent, fake, prs=prs) as app:
+            await until(lambda: "plan_published" in kinds(app))
+
+    asyncio.run(restart())
+    assert_published_once(project, remote, prs)
+
+    async def third_run():
+        async with running(project.parent, fake, prs=prs) as app:
+            await asyncio.sleep(0.3)
+            assert "plan_published" not in kinds(app) and "plan_publish_failed" not in kinds(app)
+
+    asyncio.run(third_run())
+    assert len(prs.created) == 1
+
+
+def test_a_transient_omnigent_error_at_the_startup_check_keeps_the_card_watched_and_timed_until_it_reconciles(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            return vault, await assigned(app, "CARD-03")
+
+    vault, generator = asyncio.run(first_run())
+    fake.reply(generator, json.dumps({"status": "completed", "summary": "C built."}))  # a turn end missed while down
+    fake.script("GET", f"/v1/sessions/{generator}", 500, {"error": {"code": "internal", "message": "transient"}})
+    sessions = len(fake.calls("POST", "/v1/sessions"))
+
+    async def second_run():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            assert generator in engine.watcher.watching and (PROJECT, 1, "CARD-03") in engine._timers
+            await asyncio.sleep(0.3)
+            assert vault.read_card("CARD-03").column == "executing"
+            fake.overrides.clear()
+            await assigned(app, "CARD-03", "evaluator")
+            card = vault.read_card("CARD-03")
+            assert (card.column, card.generator_session_id) == ("reviewing", generator)
+
+    asyncio.run(second_run())
+    assert len(fake.calls("POST", "/v1/sessions")) == sessions + 1  # only the evaluator: the generator was not redispatched
