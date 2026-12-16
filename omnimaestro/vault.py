@@ -1,0 +1,526 @@
+"""Single reader/writer of each Project's `.omnimaestro/` vault: schemas, mutability rules and Plan numbering."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import yaml
+
+from omnimaestro.plan_parser import PlanValidationError, dedent, list_items, parse_plan  # noqa: F401 (re-exported)
+
+if TYPE_CHECKING:
+    from omnimaestro.index import Index
+
+VAULT_DIR = ".omnimaestro"
+DOC_STATUSES = ("under_development", "under_review", "approved")
+COLUMNS = ("backlog", "executing", "reviewing", "done")
+ATTENTIONS = ("none", "question", "blocked")
+RESULTS = ("passed", "failed")
+VERDICTS = ("approved", "rejected")
+LOG_KINDS = ("generator", "evaluator", "blocked")
+MAX_ITERATIONS = 3
+STAGES = ("specification", "planning", "execution")
+
+PLAN_DIR_RE = re.compile(r"^PLAN-(\d{3,})-(.+)$")
+PLAN_BRANCH_RE = re.compile(r"^omnimaestro/plan-(\d+)\b")
+TASK_RE = re.compile(r"^- \[([ x])\] (T\d+): ?(.*)$")
+CRITERION_RE = re.compile(r"^- \[([ x])\] (C\d+): ?(.*)$")
+RESULT_RE = re.compile(r"^- \*\*Result:\*\* (passed|failed)$")
+EVIDENCE_RE = re.compile(r"^- \*\*Evidence:\*\*(?: (.*))?$")
+LOG_RE = re.compile(r"^- \*\*\[(\d+)\] (Generator|Evaluator \((approved|rejected)\)|Blocked):\*\*(?: (.*))?$")
+CARD_TITLE_RE = re.compile(r"^# (CARD-\d{2}): (.*)$")
+
+# Serializes every read-modify-write so concurrent callers (MCP, UI, engine) never lose updates.
+_LOCK = threading.RLock()
+_reserved_numbers: dict[Path, set[int]] = {}
+
+
+class VaultError(Exception):
+    """Invalid vault operation: unknown id, invalid value, malformed file, ..."""
+
+
+class FrozenFileError(VaultError):
+    """Write rejected because the target file is immutable in the Plan's current stage."""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def slugify(text: str) -> str:
+    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")[:48].rstrip("-") or "untitled"
+
+
+# --- Files --------------------------------------------------------------------
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(text)
+    os.replace(tmp, path)
+
+
+def _dump(frontmatter: dict, body: str) -> str:
+    return "---\n" + yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True) + "---\n" + body
+
+
+def _load(path: Path) -> tuple[dict, str]:
+    text = path.read_text(encoding="utf-8")
+    end = text.find("\n---\n", 3)
+    if not text.startswith("---\n") or end == -1:
+        raise VaultError(f"{path}: missing YAML frontmatter")
+    frontmatter = yaml.safe_load(text[4 : end + 1]) or {}
+    # Hand edits may leave unquoted timestamps that YAML parses as datetimes.
+    return {k: v.isoformat() if isinstance(v, datetime) else v for k, v in frontmatter.items()}, text[end + 5 :]
+
+
+def _check(path: Path, name: str, value, allowed) -> None:
+    if value not in allowed:
+        raise VaultError(f"{path}: invalid {name} {value!r}; expected one of {', '.join(map(str, allowed))}")
+
+
+def _render_item(prefix: str, text: str, indent: str = "  ") -> list[str]:
+    first, *rest = text.split("\n")
+    return [f"{prefix}{first}".rstrip()] + [f"{indent}{line}" if line else "" for line in rest]
+
+
+# --- SPEC.md / PLAN.md --------------------------------------------------------
+
+
+@dataclass
+class Document:
+    """SPEC.md or PLAN.md: frontmatter (status, session_id, updated_at) and a verbatim markdown body."""
+
+    status: str
+    session_id: str | None
+    updated_at: str
+    body: str
+
+
+def _read_document(path: Path) -> Document:
+    meta, body = _load(path)
+    try:
+        document = Document(status=meta["status"], session_id=meta["session_id"], updated_at=meta["updated_at"], body=body)
+    except KeyError as missing:
+        raise VaultError(f"{path}: missing frontmatter field {missing}") from None
+    _check(path, "status", document.status, DOC_STATUSES)
+    return document
+
+
+def _write_document(path: Path, document: Document) -> None:
+    _check(path, "status", document.status, DOC_STATUSES)
+    meta = {"status": document.status, "session_id": document.session_id, "updated_at": document.updated_at}
+    _atomic_write(path, _dump(meta, document.body))
+
+
+# --- Cards --------------------------------------------------------------------
+
+
+@dataclass
+class Task:
+    id: str  # T1..Tn in order of appearance in the PLAN card section
+    text: str
+    done: bool = False
+
+
+@dataclass
+class Criterion:
+    id: str  # C1..Cn in order of appearance in the PLAN card section
+    text: str
+    result: str | None = None  # passed | failed, once evaluated
+    evidence: str | None = None
+
+
+@dataclass
+class LogEntry:
+    iteration: int
+    kind: str  # generator (summary) | evaluator (summary, with verdict) | blocked (reason)
+    text: str
+    verdict: str | None = None  # evaluator entries only: approved | rejected
+
+
+@dataclass
+class Card:
+    id: str
+    title: str
+    column: str = "backlog"
+    attention: str = "none"
+    depends_on: list[str] = field(default_factory=list)
+    iteration: int = 0
+    branch: str | None = None
+    generator_session_id: str | None = None
+    evaluator_session_ids: list[str] = field(default_factory=list)
+    updated_at: str = ""
+    description: str = ""
+    tasks: list[Task] = field(default_factory=list)
+    criteria: list[Criterion] = field(default_factory=list)
+    references: str = ""
+    log: list[LogEntry] = field(default_factory=list)
+
+
+CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
+
+
+def _validate_card(path: Path, card: Card) -> None:
+    _check(path, "column", card.column, COLUMNS)
+    _check(path, "attention", card.attention, ATTENTIONS)
+    if not isinstance(card.iteration, int) or not 0 <= card.iteration <= MAX_ITERATIONS:
+        raise VaultError(f"{path}: invalid iteration {card.iteration!r}; expected an integer from 0 to {MAX_ITERATIONS}")
+    for criterion in card.criteria:
+        if criterion.result is not None:
+            _check(path, f"result of {criterion.id}", criterion.result, RESULTS)
+    for entry in card.log:
+        _check(path, "log entry kind", entry.kind, LOG_KINDS)
+        if entry.kind == "evaluator":
+            _check(path, "log entry verdict", entry.verdict, VERDICTS)
+
+
+def _render_card(card: Card) -> str:
+    lines = [f"# {card.id}: {card.title}", ""]
+    if card.description:
+        lines += [card.description, ""]
+    lines += ["## Tasks", ""]
+    for task in card.tasks:
+        lines += _render_item(f"- [{'x' if task.done else ' '}] {task.id}: ", task.text)
+    lines += ["", "## Success Criteria", ""]
+    for criterion in card.criteria:
+        lines += _render_item(f"- [{'x' if criterion.result == 'passed' else ' '}] {criterion.id}: ", criterion.text)
+        if criterion.result is not None:
+            lines.append(f"  - **Result:** {criterion.result}")
+            lines += _render_item("  - **Evidence:** ", criterion.evidence or "", indent="    ")
+    lines += ["", "## References", ""]
+    if card.references:
+        lines += [card.references, ""]
+    lines += ["## Iteration Log", ""]
+    for entry in card.log:
+        label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
+        lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
+    meta = {name: getattr(card, name) for name in CARD_FRONTMATTER}
+    return _dump(meta, "\n".join(lines).rstrip("\n") + "\n")
+
+
+def _card_sections(path: Path, body: str) -> tuple[re.Match, dict[str, list[str]]]:
+    lines = body.split("\n")
+    title = CARD_TITLE_RE.match(lines[0])
+    # Only column-0 lines matter: every free text written after the PLAN decomposition is indented.
+    heads, fence = [], False
+    for i, line in enumerate(lines):
+        if line.startswith(("```", "~~~")):
+            fence = not fence
+        elif not fence and line.startswith("## "):
+            heads.append((i, line[3:].strip()))
+    expected = ["Tasks", "Success Criteria", "References", "Iteration Log"]
+    if not title or [text for _, text in heads] != expected:
+        raise VaultError(f"{path}: malformed card body; expected '# CARD-<kk>: <title>' and the sections {expected}")
+    sections = {"": lines[1 : heads[0][0]]}
+    for n, (start, name) in enumerate(heads):
+        sections[name] = lines[start + 1 : heads[n + 1][0] if n + 1 < len(heads) else len(lines)]
+    return title, sections
+
+
+def _parse_items(path: Path, lines: list[str], item_re: re.Pattern, section: str) -> list[tuple[re.Match, list[str]]]:
+    items, unexpected = list_items(lines, item_re)
+    if unexpected:
+        raise VaultError(f"{path}: unexpected line in '## {section}': {unexpected[0]!r}")
+    return items
+
+
+def _read_card(path: Path) -> Card:
+    meta, body = _load(path)
+    missing = [name for name in CARD_FRONTMATTER if name not in meta]
+    if missing:
+        raise VaultError(f"{path}: missing frontmatter field(s) {', '.join(missing)}")
+    title, sections = _card_sections(path, body)
+    if title.group(1) != meta["id"]:
+        raise VaultError(f"{path}: title id {title.group(1)} does not match frontmatter id {meta['id']}")
+
+    def text(match: re.Match, continuation: list[str], group: int) -> str:
+        return "\n".join([match.group(group) or "", *continuation])
+
+    tasks = [Task(m.group(2), text(m, cont, 3), m.group(1) == "x") for m, cont in _parse_items(path, sections["Tasks"], TASK_RE, "Tasks")]
+    criteria = []
+    for m, cont in _parse_items(path, sections["Success Criteria"], CRITERION_RE, "Success Criteria"):
+        # Result/Evidence are always the last two bullets of an evaluated criterion.
+        at = next((i for i in range(len(cont) - 2, -1, -1) if RESULT_RE.match(cont[i]) and EVIDENCE_RE.match(cont[i + 1])), None)
+        if at is None:
+            criteria.append(Criterion(m.group(2), text(m, cont, 3)))
+            continue
+        evidence = [EVIDENCE_RE.match(cont[at + 1]).group(1) or ""] + [dedent(line) if line else "" for line in cont[at + 2 :]]
+        criteria.append(Criterion(m.group(2), text(m, cont[:at], 3), RESULT_RE.match(cont[at]).group(1), "\n".join(evidence)))
+    log = []
+    for m, cont in _parse_items(path, sections["Iteration Log"], LOG_RE, "Iteration Log"):
+        kind = m.group(2).split(" ")[0].lower()
+        log.append(LogEntry(int(m.group(1)), kind, text(m, cont, 4), m.group(3)))
+
+    card = Card(
+        **{name: meta[name] for name in CARD_FRONTMATTER},
+        title=title.group(2),
+        description="\n".join(sections[""]).strip("\n"),
+        tasks=tasks,
+        criteria=criteria,
+        references="\n".join(sections["References"]).strip("\n"),
+        log=log,
+    )
+    _validate_card(path, card)
+    return card
+
+
+# --- Plans --------------------------------------------------------------------
+
+
+def plans_dir(base: Path) -> Path:
+    """`.omnimaestro/plans/` of a checkout: the Plan worktree (versioned) or the Project's main checkout."""
+    return base / VAULT_DIR / "plans"
+
+
+def plan_dirs(base: Path) -> list[Path]:
+    root = plans_dir(base)
+    return sorted(p for p in root.iterdir() if p.is_dir() and PLAN_DIR_RE.match(p.name)) if root.is_dir() else []
+
+
+class PlanVault:
+    """Files of one Plan (`PLAN-<nnn>-<slug>/`). Every write enforces the mutability rules and refreshes the index."""
+
+    def __init__(self, path: Path, project: str, index: Index | None = None):
+        match = PLAN_DIR_RE.match(path.name)
+        if not match:
+            raise VaultError(f"{path}: not a Plan directory (expected PLAN-<nnn>-<slug>)")
+        self.path = path
+        self.project = project
+        self.index = index
+        self.number = int(match.group(1))
+        self.slug = match.group(2)
+        self.id = f"PLAN-{self.number:03d}"
+
+    @classmethod
+    def at(cls, base: Path, number: int, slug: str, project: str, index: Index | None = None) -> PlanVault:
+        return cls(plans_dir(base) / f"PLAN-{number:03d}-{slug}", project, index)
+
+    @property
+    def spec_path(self) -> Path:
+        return self.path / "SPEC.md"
+
+    @property
+    def plan_path(self) -> Path:
+        return self.path / "PLAN.md"
+
+    @property
+    def cards_dir(self) -> Path:
+        return self.path / "cards"
+
+    def _sync(self) -> None:
+        if self.index is not None:
+            self.index.refresh_plan(self.project, self.path)
+
+    # Stage, as derived from the files themselves.
+    def stage(self) -> str:
+        if self.read_spec().status != "approved":
+            return "specification"
+        plan = self.read_plan()
+        return "execution" if plan is not None and plan.status == "approved" else "planning"
+
+    def create(self, session_id: str | None = None) -> Document:
+        """Create the Plan directory with its SPEC.md (`under_development`, empty body)."""
+        with _LOCK:
+            if self.path.exists():
+                raise VaultError(f"{self.id}: {self.path} already exists")
+            document = Document("under_development", session_id, now(), "")
+            _write_document(self.spec_path, document)
+            self._sync()
+            return document
+
+    def read_spec(self) -> Document:
+        if not self.spec_path.is_file():
+            raise VaultError(f"{self.id}: {self.spec_path} does not exist")
+        return _read_document(self.spec_path)
+
+    def read_plan(self) -> Document | None:
+        return _read_document(self.plan_path) if self.plan_path.is_file() else None
+
+    def write_spec(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None) -> Document:
+        """Update SPEC.md (None keeps a field). Allowed only while the Plan is in Specification."""
+        with _LOCK:
+            current = self.read_spec()
+            if current.status == "approved":
+                raise FrozenFileError(f"{self.id}: SPEC.md is approved and frozen; it can only change while the Plan is in Specification")
+            return self._update_document(self.spec_path, current, body, status, session_id)
+
+    def write_plan(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None) -> Document:
+        """Create/update PLAN.md (None keeps a field). Allowed only while the Plan is in Planning.
+
+        A PLAN.md that becomes `under_review` or `approved` must be decomposable; otherwise
+        PlanValidationError is raised and nothing is written.
+        """
+        with _LOCK:
+            stage = self.stage()
+            if stage != "planning":
+                state = "approved and frozen" if stage == "execution" else "not writable yet (SPEC.md is not approved)"
+                raise FrozenFileError(f"{self.id}: PLAN.md is {state}; it can only change while the Plan is in Planning")
+            current = self.read_plan() or Document("under_development", None, "", "")
+            if (status or current.status) != "under_development":
+                parse_plan(body if body is not None else current.body)
+            return self._update_document(self.plan_path, current, body, status, session_id)
+
+    def _update_document(self, path: Path, current: Document, body, status, session_id) -> Document:
+        document = Document(
+            status=current.status if status is None else status,
+            session_id=current.session_id if session_id is None else session_id,
+            updated_at=now(),
+            body=current.body if body is None else body,
+        )
+        _write_document(path, document)
+        self._sync()
+        return document
+
+    def card_path(self, card_id: str) -> Path:
+        found = sorted(self.cards_dir.glob(f"{card_id}-*.md")) if self.cards_dir.is_dir() else []
+        if not found:
+            raise VaultError(f"{self.id}: unknown card {card_id}")
+        return found[0]
+
+    def read_card(self, card_id: str) -> Card:
+        return _read_card(self.card_path(card_id))
+
+    def list_cards(self) -> list[Card]:
+        paths = sorted(self.cards_dir.glob("CARD-*.md")) if self.cards_dir.is_dir() else []
+        return [_read_card(path) for path in paths]
+
+    def create_cards(self) -> list[Card]:
+        """Decompose the approved PLAN.md into `cards/CARD-<kk>-<slug>.md` (Backlog). All or nothing."""
+        with _LOCK:
+            if self.stage() != "execution":
+                raise VaultError(f"{self.id}: cards are created only from an approved PLAN.md")
+            if self.list_cards():
+                raise VaultError(f"{self.id}: cards already exist")
+            parsed = parse_plan(self.read_plan().body)
+            timestamp = now()
+            cards = [
+                Card(
+                    id=section.id,
+                    title=section.title,
+                    depends_on=section.depends_on,
+                    updated_at=timestamp,
+                    description=section.description,
+                    tasks=[Task(f"T{n}", text) for n, text in enumerate(section.tasks, 1)],
+                    criteria=[Criterion(f"C{n}", text) for n, text in enumerate(section.criteria, 1)],
+                    references=section.references,
+                )
+                for section in parsed.cards
+            ]
+            for card in cards:
+                _atomic_write(self.cards_dir / f"{card.id}-{slugify(card.title)}.md", _render_card(card))
+            self._sync()
+            return cards
+
+    def update_card(self, card_id: str, mutate: Callable[[Card], None]) -> Card:
+        """Read the card, apply `mutate` to it and write it back; rejected once the card is in Done."""
+        with _LOCK:
+            path = self.card_path(card_id)
+            current = _read_card(path)
+            if current.column == "done":
+                raise FrozenFileError(f"{self.id}/{card_id}: the card is in Done and frozen")
+            card = _read_card(path)
+            mutate(card)
+            if (card.id, card.title) != (current.id, current.title):
+                raise VaultError(f"{self.id}/{card_id}: the card id and title cannot change")
+            _validate_card(path, card)
+            card.updated_at = now()
+            _atomic_write(path, _render_card(card))
+            self._sync()
+            return card
+
+    def check_task(self, card_id: str, task_id: str) -> Card:
+        def mutate(card: Card) -> None:
+            task = next((t for t in card.tasks if t.id == task_id), None)
+            if task is None:
+                raise VaultError(f"{self.id}/{card_id}: unknown task {task_id}; tasks are {', '.join(t.id for t in card.tasks)}")
+            task.done = True
+
+        return self.update_card(card_id, mutate)
+
+    def set_criterion(self, card_id: str, criterion_id: str, result: str, evidence: str) -> Card:
+        if result not in RESULTS:
+            raise VaultError(f"invalid result {result!r}; expected passed or failed")
+
+        def mutate(card: Card) -> None:
+            criterion = next((c for c in card.criteria if c.id == criterion_id), None)
+            if criterion is None:
+                raise VaultError(f"{self.id}/{card_id}: unknown criterion {criterion_id}; criteria are {', '.join(c.id for c in card.criteria)}")
+            criterion.result, criterion.evidence = result, evidence.strip()
+
+        return self.update_card(card_id, mutate)
+
+    def add_log_entry(self, card_id: str, entry: LogEntry) -> Card:
+        entry = replace(entry, text=entry.text.strip())
+        return self.update_card(card_id, lambda card: card.log.append(entry))
+
+
+# --- Project vault ------------------------------------------------------------
+
+
+def init_project_vault(project_dir: Path, versioning: bool) -> Path:
+    """Create `.omnimaestro/{guidelines,wikis,plans}` in the main checkout (idempotent).
+
+    Without vault versioning, also make sure `.omnimaestro/` is in the Project's `.gitignore`.
+    """
+    vault = project_dir / VAULT_DIR
+    for name in ("guidelines", "wikis", "plans"):
+        (vault / name).mkdir(parents=True, exist_ok=True)
+    if not versioning:
+        gitignore = project_dir / ".gitignore"
+        text = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
+        if VAULT_DIR not in {line.strip().strip("/") for line in text.splitlines()}:
+            gitignore.write_text(text + ("\n" if text and not text.endswith("\n") else "") + f"{VAULT_DIR}/\n", encoding="utf-8")
+    return vault
+
+
+def _git(project_dir: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(project_dir), *args], capture_output=True, text=True)
+
+
+def default_branch(project_dir: Path) -> str:
+    """`origin/HEAD` when known, otherwise the branch checked out in the main checkout."""
+    remote_head = _git(project_dir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    if remote_head.returncode == 0:
+        return remote_head.stdout.strip().split("/", 1)[1]
+    return _git(project_dir, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+
+
+def used_plan_numbers(project_dir: Path) -> set[int]:
+    """Plan numbers present locally, on the default branch (local and remote-tracking) and on every Plan branch."""
+    numbers = {int(PLAN_DIR_RE.match(p.name).group(1)) for p in plan_dirs(project_dir)}
+    default = default_branch(project_dir)
+    refs = _git(project_dir, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").stdout.split()
+    for ref in refs:
+        branch = ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else ref.split("/", 3)[-1]
+        plan_branch = PLAN_BRANCH_RE.match(branch)
+        if plan_branch:
+            numbers.add(int(plan_branch.group(1)))
+        elif branch != default:
+            continue
+        tree = _git(project_dir, "ls-tree", "--name-only", f"{ref}:{VAULT_DIR}/plans")
+        numbers |= {int(m.group(1)) for m in map(PLAN_DIR_RE.match, tree.stdout.split()) if m}
+    return numbers
+
+
+def allocate_plan_number(project_dir: Path) -> int:
+    """Next Plan number, colliding with no existing Plan nor with numbers already allocated by this process."""
+    with _LOCK:
+        reserved = _reserved_numbers.setdefault(project_dir.resolve(), set())
+        number = max(used_plan_numbers(project_dir) | reserved, default=0) + 1
+        reserved.add(number)
+        return number
+

@@ -11,6 +11,7 @@ from omnimaestro.app import create_app
 from omnimaestro.config import Config, SmtpConfig
 from omnimaestro.omnigent import OmnigentError, ensure_omnigent
 from omnimaestro.projects import discover_projects
+from omnimaestro.vault import init_project_vault
 
 log = logging.getLogger("omnimaestro")
 
@@ -97,6 +98,8 @@ def main(argv: list[str] | None = None) -> None:
     config = parse_config(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     projects = discover_projects(config.root)
+    for project in projects:
+        init_project_vault(project.path, config.vault_versioning)
     app = create_app(config, projects)
     # Turn SIGTERM into an exception so the stack unwinds and a started Omnigent is stopped.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
