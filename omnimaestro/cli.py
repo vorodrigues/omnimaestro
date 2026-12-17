@@ -15,6 +15,7 @@ from omnimaestro.projects import discover_projects
 from omnimaestro.vault import init_project_vault
 
 log = logging.getLogger("omnimaestro")
+SHUTDOWN_GRACE = 3  # seconds the server waits for open connections when stopping
 
 
 def _positive_int(value: str) -> int:
@@ -110,7 +111,8 @@ def main(argv: list[str] | None = None) -> None:
         with ensure_omnigent(config.omnigent_url):
             app.state.omnigent = setup_omnigent(config, projects)
             log.info("Omnimaestro UI at http://localhost:%d", config.port)
-            uvicorn.run(app, host="127.0.0.1", port=config.port, log_level="warning")
+            # Open UI streams (`/api/events`, chat) never end on their own: without a bound, a stop waits for every tab.
+            uvicorn.run(app, host="127.0.0.1", port=config.port, log_level="warning", timeout_graceful_shutdown=SHUTDOWN_GRACE)
     except KeyboardInterrupt:
         pass
     except OmnigentError as error:

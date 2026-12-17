@@ -66,6 +66,21 @@ def test_absent_omnigent_is_started_and_stopped_on_exit(root, fake_omni, tmp_pat
     assert not http_ok(f"{fake_omni.url}/health")
 
 
+def test_an_open_ui_event_stream_never_holds_the_exit(root, fake_omni, tmp_path):
+    """A browser tab keeps `/api/events` open; stopping Omnimaestro must not wait for it to close."""
+    server = subprocess.Popen([sys.executable, str(FAKE_OMNIGENT), str(fake_omni.port)])
+    try:
+        assert wait_for(lambda: http_ok(f"{fake_omni.url}/health"))
+        proc, ui = run_omnimaestro(root, fake_omni.url, tmp_path)
+        with urllib.request.urlopen(ui + "api/events", timeout=30) as stream:
+            assert stream.readline().startswith(b"data:")  # subscribed and held open, like the UI
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=15) == 0
+    finally:
+        server.terminate()
+        server.wait()
+
+
 def test_omnigent_that_never_comes_up_fails_and_is_still_stopped(fake_omni, monkeypatch):
     monkeypatch.setenv("FAKE_OMNI_START_SERVER", "0")
     with pytest.raises(OmnigentError, match="did not become reachable"):
