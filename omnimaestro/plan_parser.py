@@ -8,7 +8,7 @@ DEPENDS_RE = re.compile(r"^\**Depends on:\**(.*)$")
 CARD_ID_RE = re.compile(r"^CARD-\d{2}$")
 CARD_REF_RE = re.compile(r"\bCARD-\d{2}\b")
 ITEM_RE = re.compile(r"^[-*] \[([ xX])\] (\S.*)$")
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^(#{1,6}) +(.*)$")
 SUBSECTIONS = ("Tasks", "Success Criteria", "References")
 EMPTY_DEPENDS = {"", "-", "—", "none", "None"}
@@ -40,16 +40,31 @@ class ParsedPlan:
     cards: list[CardSection]
 
 
+def fenced(lines: list[str]) -> list[bool]:
+    """For each line, whether it is a code fence or inside a fenced block (shared by the PLAN parser and the card files).
+
+    CommonMark rules: a fence opens with 3+ backticks or tildes (up to 3 spaces of indent) and closes only with the
+    same character, at least as many, and nothing else on the line.
+    """
+    mask, fence = [], None
+    for line in lines:
+        match = FENCE_RE.match(line)
+        if fence is None:
+            opens = match is not None and not (match.group(1)[0] == "`" and "`" in match.group(2))
+            fence = match.group(1) if opens else None
+            mask.append(opens)
+        else:
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence) and not match.group(2).strip():
+                fence = None
+            mask.append(True)
+    return mask
+
+
 def headings(lines: list[str]) -> list[tuple[int, int, str]]:
     """(line index, level, text) of every heading outside fenced code blocks."""
-    found, fence = [], None
-    for i, line in enumerate(lines):
-        fence_match = FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            fence = marker if fence is None else (None if marker == fence else fence)
-            continue
-        heading = HEADING_RE.match(line) if fence is None else None
+    found = []
+    for i, (line, in_fence) in enumerate(zip(lines, fenced(lines))):
+        heading = None if in_fence else HEADING_RE.match(line)
         if heading:
             found.append((i, len(heading.group(1)), heading.group(2).strip()))
     return found

@@ -423,7 +423,7 @@ def test_a_restart_watches_the_live_sessions_again_without_asking_twice(project,
 
     async def second_run():
         async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
-            assert app.state.engine.watcher.watching == {specifier}
+            await until(lambda: app.state.engine.watcher.watching == {specifier})  # startup reconciliation runs in the background
             await asyncio.sleep(0.3)
             assert app.state.registry.index.plans()[0]["spec_attention"] == "question"
             assert "question_asked" not in kinds(app)

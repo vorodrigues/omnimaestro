@@ -158,7 +158,9 @@ class ProjectGit:
         path, branch, plan = self.card_worktree(number, card_id), card_branch(number, card_id), plan_branch(number)
         with _LOCK:
             if path.resolve() in self._registered_worktrees():
-                return path
+                if path.is_dir():
+                    return path
+                _run(self.project_dir, "worktree", "prune")  # registered but deleted: add it again
             if not self._branch_exists(plan):
                 raise GitError(f"{plan} does not exist; create the Plan worktree first")
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -208,6 +210,8 @@ class ProjectGit:
             if probe.returncode:
                 raise GitError(f"git merge-tree failed in {worktree}: {probe.stderr.strip()}")
             message = f"PLAN-{number:03d}: merge {card_id}"
+            # Vault changes left staged (e.g. a crash mid-commit) would make the merge refuse to run; they stay in the worktree.
+            _run(worktree, "reset", "--quiet", "--", VAULT_DIR, check=False)
             merge = _run(worktree, *identity_args(worktree), "merge", "--no-ff", "--no-edit", "-m", message, card, check=False)
             if merge.returncode:
                 _run(worktree, "merge", "--abort", check=False)

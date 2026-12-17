@@ -165,3 +165,34 @@ def retry_message(card: Card, instructions: str | None) -> str:
     if instructions and instructions.strip():
         lines += ["", "## Instructions from the user", "", instructions.strip()]
     return "\n".join(lines) + "\n"
+
+
+# Every message the engine sends starts with ENGINE_HEADER, so the engine's messages are told apart from user chats.
+ENGINE_HEADER = "# Omnimaestro"
+REPROMPT_HEADER = "# Omnimaestro: final answer missing"
+GENERATOR_FINAL = '{"status": "completed", "summary": "<one line per deliverable>"}'
+EVALUATOR_FINAL = '{"verdict": "approved" | "rejected", "criteria": [{"id": "C1", "result": "passed" | "failed", "evidence": "<what you checked>"}], "summary": "<one or two sentences>"}'
+
+
+def reprompt_message(card_id: str, role: str, problem: str) -> str:
+    """The generator or evaluator turn ended without a valid final JSON: ask for it again (bounded by the engine)."""
+    final = GENERATOR_FINAL if role == "generator" else EVALUATOR_FINAL
+    todo = "If the card is not finished, finish it and call card_submit. " if role == "generator" else "Record any criterion still missing with card_set_criterion. "
+    lines = [
+        REPROMPT_HEADER,
+        "",
+        f"Your last turn on {card_id} ended without the required final JSON: {problem}.",
+        "",
+        f"{todo}End the turn with a message that contains only this JSON object, with no code fence and no other text:",
+        "",
+        final,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def planner_reprompt_message() -> str:
+    """The planner's turn ended without a successful plan_submit."""
+    return (
+        f"{REPROMPT_HEADER}\n\nYour last turn ended without a successful plan_submit. Submit the complete PLAN with plan_submit, "
+        "fixing and resubmitting it until it is accepted.\n"
+    )

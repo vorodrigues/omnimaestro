@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import yaml
 
-from omnimaestro.plan_parser import PlanValidationError, dedent, list_items, parse_plan  # noqa: F401 (re-exported)
+from omnimaestro.plan_parser import PlanValidationError, dedent, fenced, list_items, parse_plan  # noqa: F401 (re-exported)
 
 if TYPE_CHECKING:
     from omnimaestro.index import Index
@@ -42,6 +43,7 @@ LOG_RE = re.compile(r"^- \*\*\[(\d+)\] (Generator|Evaluator \((approved|rejected
 CARD_TITLE_RE = re.compile(r"^# (CARD-\d{2}): (.*)$")
 
 KEEP = object()  # "leave unchanged" for optional arguments where None is a meaningful value
+log = logging.getLogger(__name__)
 
 # Serializes every read-modify-write so concurrent callers (MCP, UI, engine) never lose updates.
 _LOCK = threading.RLock()
@@ -73,19 +75,35 @@ def _atomic_write(path: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     with os.fdopen(fd, "w", encoding="utf-8") as file:
         file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
     os.replace(tmp, path)
+    _fsync_dir(path.parent)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _dump(frontmatter: dict, body: str) -> str:
     return "---\n" + yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True) + "---\n" + body
 
 
-def _load(path: Path) -> tuple[dict, str]:
-    text = path.read_text(encoding="utf-8")
+def _load(path: Path, text: str | None = None) -> tuple[dict, str]:
+    text = path.read_text(encoding="utf-8") if text is None else text
     end = text.find("\n---\n", 3)
     if not text.startswith("---\n") or end == -1:
         raise VaultError(f"{path}: missing YAML frontmatter")
-    frontmatter = yaml.safe_load(text[4 : end + 1]) or {}
+    try:
+        frontmatter = yaml.safe_load(text[4 : end + 1]) or {}
+    except yaml.YAMLError as error:
+        raise VaultError(f"{path}: invalid YAML frontmatter: {error}") from None
+    if not isinstance(frontmatter, dict):
+        raise VaultError(f"{path}: the frontmatter is not a mapping")
     # Hand edits may leave unquoted timestamps that YAML parses as datetimes.
     return {k: v.isoformat() if isinstance(v, datetime) else v for k, v in frontmatter.items()}, text[end + 5 :]
 
@@ -108,8 +126,9 @@ class Document:
     """SPEC.md or PLAN.md: frontmatter (status, session_id, updated_at) and a verbatim markdown body.
 
     Additive, optional frontmatter (omitted while at its default): `title` and `description` (the Plan title and
-    initial description, SPEC.md only), `attention` (as on cards) and `question` (the pending agent question,
-    see `Card.question`).
+    initial description, SPEC.md only), `attention` (as on cards), `question` and `queued_questions` (the pending
+    agent questions, see `Card.question`), and the engine bookkeeping `pending_message` (instructions owed to the
+    agent session) and `pending_effect` (the approval commit still owed).
     """
 
     status: str
@@ -120,6 +139,12 @@ class Document:
     attention: str = "none"
     question: dict | None = None
     description: str | None = None
+    queued_questions: list[dict] = field(default_factory=list)
+    pending_message: str | None = None
+    pending_effect: str | None = None
+
+
+DOCUMENT_OPTIONAL = ("queued_questions", "pending_message", "pending_effect")
 
 
 def _read_document(path: Path) -> Document:
@@ -128,7 +153,7 @@ def _read_document(path: Path) -> Document:
         document = Document(
             status=meta["status"], session_id=meta["session_id"], updated_at=meta["updated_at"], body=body,
             title=meta.get("title"), attention=meta.get("attention", "none"), question=meta.get("question"),
-            description=meta.get("description"),
+            description=meta.get("description"), **{name: meta[name] for name in DOCUMENT_OPTIONAL if name in meta},
         )
     except KeyError as missing:
         raise VaultError(f"{path}: missing frontmatter field {missing}") from None
@@ -148,6 +173,7 @@ def _write_document(path: Path, document: Document) -> None:
     _check(path, "attention", document.attention, ATTENTIONS)
     meta = {"status": document.status, "session_id": document.session_id, "updated_at": document.updated_at}
     meta |= _optional_meta(document.title, document.attention, document.question, document.description)
+    meta |= {name: getattr(document, name) for name in DOCUMENT_OPTIONAL if getattr(document, name)}
     _atomic_write(path, _dump(meta, document.body))
 
 
@@ -204,6 +230,8 @@ class Card:
     pending_message: str | None = None
     # `pending_effect` names the Done/blocked transition whose email and vault commit are still owed.
     pending_effect: str | None = None
+    # Further pending questions of the session, answered after `question` (each in turn).
+    queued_questions: list[dict] = field(default_factory=list)
 
     @property
     def current_evaluator(self) -> str | None:
@@ -212,7 +240,7 @@ class Card:
         return ids[-1] if len(ids) > (self.review_start or 0) else None
 
 
-ENGINE_FIELDS = ("review_start", "pending_message", "pending_effect")  # card bookkeeping the agents never see
+ENGINE_FIELDS = ("review_start", "pending_message", "pending_effect", "queued_questions")  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
 
 
@@ -251,7 +279,7 @@ def _render_card(card: Card) -> str:
         label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
         lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
     meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | _optional_meta(None, "none", card.question)
-    meta |= {name: getattr(card, name) for name in ENGINE_FIELDS if getattr(card, name) is not None}
+    meta |= {name: getattr(card, name) for name in ENGINE_FIELDS if getattr(card, name) not in (None, [])}
     return _dump(meta, "\n".join(lines).rstrip("\n") + "\n")
 
 
@@ -265,12 +293,7 @@ def _card_sections(path: Path, body: str) -> tuple[re.Match, dict[str, list[str]
     lines = body.split("\n")
     title = CARD_TITLE_RE.match(lines[0])
     # Only column-0 lines matter: every free text written after the PLAN decomposition is indented.
-    heads, fence = [], False
-    for i, line in enumerate(lines):
-        if line.startswith(("```", "~~~")):
-            fence = not fence
-        elif not fence and line.startswith("## "):
-            heads.append((i, line[3:].strip()))
+    heads = [(i, line[3:].strip()) for i, (line, in_fence) in enumerate(zip(lines, fenced(lines))) if not in_fence and line.startswith("## ")]
     expected = ["Tasks", "Success Criteria", "References", "Iteration Log"]
     if not title or [text for _, text in heads] != expected:
         raise VaultError(f"{path}: malformed card body; expected '# CARD-<kk>: <title>' and the sections {expected}")
@@ -287,8 +310,8 @@ def _parse_items(path: Path, lines: list[str], item_re: re.Pattern, section: str
     return items
 
 
-def _read_card(path: Path) -> Card:
-    meta, body = _load(path)
+def _read_card(path: Path, text: str | None = None) -> Card:
+    meta, body = _load(path, text)
     missing = [name for name in CARD_FRONTMATTER if name not in meta]
     if missing:
         raise VaultError(f"{path}: missing frontmatter field(s) {', '.join(missing)}")
@@ -326,9 +349,40 @@ def _read_card(path: Path) -> Card:
         review_start=meta.get("review_start"),
         pending_message=meta.get("pending_message"),
         pending_effect=meta.get("pending_effect"),
+        queued_questions=meta.get("queued_questions") or [],
     )
     _validate_card(path, card)
     return card
+
+
+def _cards_from_plan(body: str, timestamp: str) -> list[Card]:
+    """The Backlog cards of a PLAN.md; PlanValidationError unless it decomposes and every card survives the
+    card file round trip (rendered, then read back)."""
+    cards = [
+        Card(
+            id=section.id,
+            title=section.title,
+            depends_on=section.depends_on,
+            updated_at=timestamp,
+            description=section.description,
+            tasks=[Task(f"T{n}", text) for n, text in enumerate(section.tasks, 1)],
+            criteria=[Criterion(f"C{n}", text) for n, text in enumerate(section.criteria, 1)],
+            references=section.references,
+        )
+        for section in parse_plan(body).cards
+    ]
+    errors = []
+    for card in cards:
+        try:
+            back = _read_card(Path(f"{card.id}.md"), _render_card(card))
+        except VaultError as error:
+            errors.append(f"{card.id} cannot be stored as a card file: {error}")
+            continue
+        if back != card:
+            errors.append(f"{card.id} does not survive the card file round trip; check its code fences and headings")
+    if errors:
+        raise PlanValidationError(errors)
+    return cards
 
 
 # --- Plans --------------------------------------------------------------------
@@ -387,8 +441,12 @@ class PlanVault:
             _atomic_write(self.pr_path, _dump({"url": url, "published_at": now()}, f"# {self.id} pull request\n\n{url}\n"))
 
     def _sync(self) -> None:
+        # The files are written: a failing index refresh must not fail (and half-apply) the caller's transition.
         if self.index is not None:
-            self.index.refresh_plan(self.project, self.path)
+            try:
+                self.index.refresh_plan(self.project, self.path)
+            except Exception:
+                log.exception("Refreshing the index for %s failed; it is refreshed again on the next write or at startup", self.path)
 
     # Stage, as derived from the files themselves.
     def stage(self) -> str:
@@ -415,15 +473,18 @@ class PlanVault:
     def read_plan(self) -> Document | None:
         return _read_document(self.plan_path) if self.plan_path.is_file() else None
 
-    def write_spec(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None, question=KEEP) -> Document:
-        """Update SPEC.md (None keeps a field; `question` is kept unless given, None clears it). Allowed only while the Plan is in Specification."""
+    def write_spec(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None, question=KEEP, **extra) -> Document:
+        """Update SPEC.md (None keeps a field; `question` is kept unless given, None clears it). Allowed only while the Plan is in Specification.
+
+        `extra` sets the optional fields (`queued_questions`, `pending_message`, `pending_effect`) as given.
+        """
         with _LOCK:
             current = self.read_spec()
             if current.status == "approved":
                 raise FrozenFileError(f"{self.id}: SPEC.md is approved and frozen; it can only change while the Plan is in Specification")
-            return self._update_document(self.spec_path, current, body, status, session_id, question)
+            return self._update_document(self.spec_path, current, body, status, session_id, question, **extra)
 
-    def write_plan(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None, question=KEEP) -> Document:
+    def write_plan(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None, question=KEEP, **extra) -> Document:
         """Create/update PLAN.md (None keeps a field; `question` as in `write_spec`). Allowed only while the Plan is in Planning.
 
         A PLAN.md that becomes `under_review` or `approved` must be decomposable; otherwise
@@ -436,22 +497,37 @@ class PlanVault:
                 raise FrozenFileError(f"{self.id}: PLAN.md is {state}; it can only change while the Plan is in Planning")
             current = self.read_plan() or Document("under_development", None, "", "")
             if (status or current.status) != "under_development":
-                parse_plan(body if body is not None else current.body)
-            return self._update_document(self.plan_path, current, body, status, session_id, question)
+                _cards_from_plan(body if body is not None else current.body, now())
+            return self._update_document(self.plan_path, current, body, status, session_id, question, **extra)
 
-    def _update_document(self, path: Path, current: Document, body, status, session_id, question) -> Document:
+    def _update_document(self, path: Path, current: Document, body, status, session_id, question, **extra) -> Document:
+        unknown = set(extra) - set(DOCUMENT_OPTIONAL)
+        if unknown:
+            raise VaultError(f"{self.id}: unknown document field(s) {', '.join(sorted(unknown))}")
         document = replace(
             current,
             status=current.status if status is None else status,
             session_id=current.session_id if session_id is None else session_id,
             updated_at=now(),
             body=current.body if body is None else body,
+            **extra,
         )
         if question is not KEEP:
             document.question, document.attention = question, "none" if question is None else "question"
         _write_document(path, document)
         self._sync()
         return document
+
+    def settle_document(self, kind: str, effect: str | None = None) -> Document:
+        """Set SPEC.md's or PLAN.md's `pending_effect` (engine bookkeeping, so allowed once frozen too)."""
+        with _LOCK:
+            path = self.spec_path if kind == "SPEC" else self.plan_path
+            document = _read_document(path)
+            if document.pending_effect != effect:
+                document.pending_effect = effect
+                _write_document(path, document)
+                self._sync()
+            return document
 
     def card_path(self, card_id: str) -> Path:
         found = sorted(self.cards_dir.glob(f"{card_id}-*.md")) if self.cards_dir.is_dir() else []
@@ -462,34 +538,34 @@ class PlanVault:
     def read_card(self, card_id: str) -> Card:
         return _read_card(self.card_path(card_id))
 
-    def list_cards(self) -> list[Card]:
-        paths = sorted(self.cards_dir.glob("CARD-*.md")) if self.cards_dir.is_dir() else []
-        return [_read_card(path) for path in paths]
+    def list_cards(self, *, strict: bool = True) -> list[Card]:
+        """Every card; `strict=False` skips (and logs) the files that cannot be read."""
+        cards = []
+        for path in sorted(self.cards_dir.glob("CARD-*.md")) if self.cards_dir.is_dir() else []:
+            try:
+                cards.append(_read_card(path))
+            except VaultError as error:
+                if strict:
+                    raise
+                log.warning("Skipping an unreadable card file: %s", error)
+        return cards
 
     def create_cards(self) -> list[Card]:
         """Decompose the approved PLAN.md into `cards/CARD-<kk>-<slug>.md` (Backlog). All or nothing."""
         with _LOCK:
             if self.stage() != "execution":
                 raise VaultError(f"{self.id}: cards are created only from an approved PLAN.md")
-            if self.list_cards():
+            if self.cards_dir.is_dir() and any(self.cards_dir.iterdir()):
                 raise VaultError(f"{self.id}: cards already exist")
-            parsed = parse_plan(self.read_plan().body)
-            timestamp = now()
-            cards = [
-                Card(
-                    id=section.id,
-                    title=section.title,
-                    depends_on=section.depends_on,
-                    updated_at=timestamp,
-                    description=section.description,
-                    tasks=[Task(f"T{n}", text) for n, text in enumerate(section.tasks, 1)],
-                    criteria=[Criterion(f"C{n}", text) for n, text in enumerate(section.criteria, 1)],
-                    references=section.references,
-                )
-                for section in parsed.cards
-            ]
+            cards = _cards_from_plan(self.read_plan().body, now())
+            # Written aside (outside the Plan folder, so never committed) and renamed in: all cards or none.
+            staging = Path(tempfile.mkdtemp(dir=self.path.parent, prefix=f".{self.path.name}-cards-"))
             for card in cards:
-                _atomic_write(self.cards_dir / f"{card.id}-{slugify(card.title)}.md", _render_card(card))
+                _atomic_write(staging / f"{card.id}-{slugify(card.title)}.md", _render_card(card))
+            if self.cards_dir.is_dir():
+                self.cards_dir.rmdir()
+            os.replace(staging, self.cards_dir)
+            _fsync_dir(self.path)
             self._sync()
             return cards
 

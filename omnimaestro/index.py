@@ -2,13 +2,16 @@
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from omnimaestro.vault import PlanVault
+from omnimaestro.vault import PlanVault, VaultError, _read_card
+
+log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
 SCHEMA = """
@@ -42,6 +45,8 @@ class Index:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        # Vault files that could not be read (path -> error), skipped by the index and shown to the user.
+        self.errors: dict[str, str] = {}
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         # A cache with another schema is simply recreated.
@@ -60,6 +65,7 @@ class Index:
         with self._lock, self._conn:
             for table in ("projects", "plans", "cards"):
                 self._conn.execute(f"DELETE FROM {table}")
+            self.errors.clear()
             for project, plan_paths in plans.items():
                 self._conn.execute("INSERT INTO projects VALUES (?)", (project,))
                 for plan_path in plan_paths:
@@ -75,22 +81,37 @@ class Index:
         plan = PlanVault(plan_path, project)
         self._conn.execute("DELETE FROM plans WHERE project = ? AND number = ?", (project, plan.number))
         self._conn.execute("DELETE FROM cards WHERE project = ? AND plan_number = ?", (project, plan.number))
+        for known in [p for p in self.errors if p == str(plan_path) or p.startswith(f"{plan_path}/")]:
+            del self.errors[known]
         if not plan.spec_path.is_file():
             return
-        spec, doc = plan.read_spec(), plan.read_plan()
+        try:  # one unreadable file never takes the rest of the index down
+            spec, doc, stage = plan.read_spec(), plan.read_plan(), plan.stage()
+        except VaultError as error:
+            self._skip(str(plan_path), error)
+            return
         self._conn.execute(
             "INSERT INTO plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (project, plan.number, plan.id, plan.slug, str(plan.path), plan.stage(),
+            (project, plan.number, plan.id, plan.slug, str(plan.path), stage,
              spec.status, spec.session_id, spec.updated_at,
              doc and doc.status, doc and doc.session_id, doc and doc.updated_at,
              spec.title, spec.attention, doc and doc.attention),
         )
-        for card in plan.list_cards():
+        for card_path in sorted(plan.cards_dir.glob("CARD-*.md")) if plan.cards_dir.is_dir() else []:
+            try:
+                card = _read_card(card_path)
+            except VaultError as error:
+                self._skip(str(card_path), error)
+                continue
             self._conn.execute(
                 "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (project, plan.number, card.id, card.title, str(plan.card_path(card.id)), card.column, card.attention, json.dumps(card.depends_on),
+                (project, plan.number, card.id, card.title, str(card_path), card.column, card.attention, json.dumps(card.depends_on),
                  card.iteration, card.branch, card.generator_session_id, json.dumps(card.evaluator_session_ids), card.updated_at),
             )
+
+    def _skip(self, path: str, error: Exception) -> None:
+        log.warning("Index: skipping %s: %s", path, error)
+        self.errors[path] = str(error)
 
     def _query(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._lock:

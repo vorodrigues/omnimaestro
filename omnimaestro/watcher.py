@@ -48,8 +48,9 @@ class SessionWatcher:
         return set(self._tasks)
 
     def watch(self, session_id: str) -> None:
-        """Start following `session_id` (idempotent). Must be called from the running event loop."""
-        if session_id not in self._tasks:
+        """Start following `session_id` (idempotent; a watch that ended is started again). Must be called from the running event loop."""
+        task = self._tasks.get(session_id)
+        if task is None or task.done():
             self._tasks[session_id] = asyncio.create_task(self._follow(session_id), name=f"watch-{session_id}")
 
     def unwatch(self, session_id: str) -> None:
@@ -100,9 +101,12 @@ class SessionWatcher:
                 if idle and was_idle is not True and self.on_turn_end is not None:
                     await self._call(self.on_turn_end, session_id)
                 async for event in self.client.stream(session_id):
-                    if event.event == "session.status":
-                        idle = event.data.get("status") == "idle"
-                    await self._dispatch(session_id, event, requested, resolved)
+                    try:  # one malformed event is skipped, never the end of the watch
+                        if event.event == "session.status" and isinstance(event.data, dict):
+                            idle = event.data.get("status") == "idle"
+                        await self._dispatch(session_id, event, requested, resolved)
+                    except Exception:
+                        log.exception("Session %s: skipping the malformed event %r", session_id, event)
             except OmnigentAPIError as error:
                 if error.status == 404:
                     log.warning("Session %s no longer exists in Omnigent; not watching it anymore", session_id)
@@ -111,6 +115,8 @@ class SessionWatcher:
                 log.warning("Watching session %s failed: %s", session_id, error)
             except OmnigentError as error:
                 log.warning("Watching session %s failed: %s", session_id, error)
+            except Exception:
+                log.exception("Watching session %s failed unexpectedly; reconnecting", session_id)
             await asyncio.sleep(self.reconnect_delay)
 
     async def _dispatch(self, session_id: str, event: StreamEvent, requested, resolved) -> None:

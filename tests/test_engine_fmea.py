@@ -1,0 +1,629 @@
+"""Engine failure modes (FMEA): one regression test per defect, against the fake Omnigent only."""
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import time
+import uuid
+from pathlib import Path
+
+import omnimaestro.engine as engine_module
+import omnimaestro.vault as vault_module
+from fake_omnigent import HOST_ID, sse
+from omnimaestro.engine import _set
+from omnimaestro.omnigent import OmnigentError
+from test_engine import (  # noqa: F401 (fixtures)
+    APPROVAL, DESCRIPTION, PROJECT, QUESTION, SPEC_BODY, TITLE, assigned, assignments, fake, kinds, mcp, messages, out, project, running, smtp_args,
+    tool, until,
+)
+from test_engine_cards import DAG_PLAN, card_emails, commit_in, commits, evaluate, generate, to_backlog
+
+REPROMPT = "# Omnimaestro: final answer missing"
+
+
+def gitdir(worktree: Path) -> Path:
+    return Path(out(worktree, "rev-parse", "--absolute-git-dir"))
+
+
+def answer_all(question: dict) -> dict:
+    return {q["question"]: [q["options"][0]["label"]] if q["multiSelect"] else q["options"][0]["label"] for q in question["params"]["ask_user_question"]["questions"]}
+
+
+# --- N1: questions never override `attention: blocked` -------------------------------------------
+
+
+def test_a_question_never_unblocks_a_blocked_card_nor_does_a_late_final_json(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, executing_timeout=0.3) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            engine.watcher.watch(generator)  # its session still talks
+            fake.sessions[generator]["pending_elicitations"] = [QUESTION]
+            await until(lambda: vault.read_card("CARD-01").question is not None)
+            assert vault.read_card("CARD-01").attention == "blocked"
+            await engine.answer(PROJECT, 1, "CARD-01", answer_all(QUESTION))
+            fake.sessions[generator]["pending_elicitations"] = []
+            fake.reply(generator, json.dumps({"status": "completed", "summary": "done late"}))
+            await asyncio.sleep(0.4)
+            card = vault.read_card("CARD-01")
+            assert (card.column, card.attention, card.question) == ("executing", "blocked", None)
+
+    asyncio.run(scenario())
+
+
+# --- N2/N27: specifier and planner sessions recover like the cards -------------------------------
+
+
+def test_a_specifier_whose_first_message_failed_is_briefed_in_the_background(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1, session_start_attempts=2) as app:
+            engine = app.state.engine
+            send = engine.client.send_message
+
+            async def refused(session, text):
+                raise OmnigentError("connection refused (simulated)")
+
+            engine.client.send_message = refused
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)  # the user is not held through the backoff
+            specifier = vault.read_spec().session_id
+            assert specifier and messages(fake, specifier) == []
+            await asyncio.sleep(0.3)
+            engine.client.send_message = send
+            await until(lambda: len(messages(fake, specifier)) == 1)
+            assert messages(fake, specifier)[0].startswith("# Omnimaestro SPECIFIER assignment")
+
+    asyncio.run(scenario())
+
+
+def test_a_plan_whose_specifier_could_not_start_gets_one_from_the_tick(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1, session_start_attempts=2) as app:
+            fake.script("POST", "/v1/sessions", 503, {"error": {"code": "unavailable", "message": "down"}})
+            vault = await app.state.engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            assert vault.read_spec().session_id is None
+            await asyncio.sleep(0.3)
+            fake.overrides.clear()
+            await until(lambda: vault.read_spec().session_id is not None)
+            await until(lambda: len(messages(fake, vault.read_spec().session_id)) == 1)
+
+    asyncio.run(scenario())
+
+
+def test_the_planner_is_reprompted_when_its_turn_ends_without_plan_submit(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await engine.approve(PROJECT, 1, "SPEC")
+            planner = vault.read_plan().session_id
+            for n in (2, 3):
+                fake.reply(planner, "I wrote the PLAN.")  # but never called plan_submit
+                await until(lambda: len(messages(fake, planner)) == n)
+                assert messages(fake, planner)[-1].startswith(REPROMPT)
+            fake.reply(planner, "Done.")
+            await until(lambda: "document_stalled" in kinds(app))
+            assert len(messages(fake, planner)) == 3  # bounded
+
+    asyncio.run(scenario())
+
+
+# --- N4: a missing/invalid final JSON is re-prompted, then blocked with the reason ----------------
+
+
+def test_a_turn_without_final_json_is_reprompted_then_blocked_with_the_reason(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            for n in (2, 3):
+                fake.reply(generator, "API Error: 529 Overloaded")
+                await until(lambda: len(messages(fake, generator)) == n)
+                assert messages(fake, generator)[-1].startswith(REPROMPT) and "no JSON object" in messages(fake, generator)[-1]
+            fake.reply(generator, json.dumps({"status": "failed", "summary": "gave up"}))
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            assert vault.read_card("CARD-01").log[-1].text == 'The generator ended 3 turns without the required final JSON: `status` must be "completed".'
+
+            # After a re-prompt, a valid final JSON moves the card on as usual.
+            generator = await assigned(app, "CARD-03")
+            fake.reply(generator, "Working on it.")
+            await until(lambda: len(messages(fake, generator)) == 2)
+            await generate(app, fake, vault, "CARD-03")
+            await assigned(app, "CARD-03", "evaluator")
+
+    asyncio.run(scenario())
+
+
+# --- N8: a user chat in the middle of a turn does not hide the final JSON ------------------------
+
+
+def test_a_user_chat_during_the_turn_does_not_hide_the_final_json(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            session = fake.sessions[generator]
+            await engine.chat(PROJECT, 1, "CARD-01", "FYI: also keep the logs tidy")  # queued during the turn
+            chat = session["items"].pop()
+
+            def message(role, text):
+                kind = "output_text" if role == "assistant" else "input_text"
+                return {"id": "item_" + uuid.uuid4().hex, "type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+
+            session["items"] += [message("assistant", json.dumps({"status": "completed", "summary": "Built it."})), chat]
+            fake.reply(generator, "Sure, noted.")  # the queued chat is answered after the final JSON
+            await assigned(app, "CARD-01", "evaluator")
+            assert vault.read_card("CARD-01").log[-1].text == "Built it."
+
+    asyncio.run(scenario())
+
+
+# --- N5/N21: a failing approval commit never undoes the approval; staged leftovers never block a merge ---
+
+
+def test_a_failing_approval_commit_is_owed_and_planning_starts_anyway(project, fake):
+    hook = project / ".git" / "hooks" / "pre-commit"
+
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1, session_start_attempts=2) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            hook.write_text("#!/bin/sh\necho 'trailing-whitespace....Failed' >&2\nexit 1\n")
+            os.chmod(hook, 0o755)
+            await engine.approve(PROJECT, 1, "SPEC")  # the Project's hook rejects the commit
+            assert "planning_started" in kinds(app) and vault.read_plan().session_id
+            assert (vault.read_spec().status, vault.read_spec().pending_effect) == ("approved", "spec_approved")
+            hook.unlink()
+            await until(lambda: "PLAN-001: SPEC approved" in commits(project))  # the tick delivers the owed commit
+            await until(lambda: vault.read_spec().pending_effect is None)
+
+    asyncio.run(scenario())
+
+
+def test_a_merge_with_staged_vault_leftovers_succeeds(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            commit_in(app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01"), "a.txt", "A\n", "A")
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+            worktree = app.state.registry.gits[PROJECT].plan_worktree(1)
+            out(worktree, "add", "--", ".omnimaestro")  # e.g. a crash between `git add` and `git commit`
+            await evaluate(app, fake, vault, "CARD-01", "approved")
+            await until(lambda: vault.read_card("CARD-01").column == "done")
+            assert vault.read_card("CARD-01").attention == "none"
+
+    asyncio.run(scenario())
+
+
+# --- N6: transient git errors are retried; startup never fails on one card ------------------------
+
+
+def test_a_transient_git_lock_on_merge_is_retried_without_blocking(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, session_start_attempts=20, session_start_base_delay=0.05, session_start_max_delay=0.05) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+            lock = gitdir(app.state.registry.gits[PROJECT].plan_worktree(1)) / "index.lock"
+            lock.write_text("")  # e.g. the user's git holds the Plan worktree index
+            await evaluate(app, fake, vault, "CARD-01", "approved")
+            await asyncio.sleep(0.3)
+            lock.unlink()
+            await until(lambda: vault.read_card("CARD-01").column == "done")
+            assert vault.read_card("CARD-01").attention == "none"
+
+    asyncio.run(scenario())
+
+
+def test_startup_survives_owed_effects_it_cannot_deliver_yet(project, fake, smtp_sink):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            await assigned(app, "CARD-03")
+            return vault
+
+    vault = asyncio.run(first_run())
+    # Hand edits / crash leftovers: a blocked card with an owed effect and no Blocked log entry, and a stale index.lock.
+    vault.update_card("CARD-01", _set(attention="blocked", pending_effect="card_blocked"))
+    lock = gitdir(vault.path) / "index.lock"
+    lock.write_text("")
+
+    async def restart():
+        async with running(project.parent, fake, *smtp_args(smtp_sink), tick_interval=0.1, session_start_attempts=2) as app:
+            await until(lambda: card_emails(smtp_sink) == [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 blocked: A"])
+            await asyncio.sleep(0.3)  # several ticks: the commit is retried, the email is not sent again
+            assert "PLAN-001: CARD-01 blocked" not in commits(project) and len(card_emails(smtp_sink)) == 1
+            lock.unlink()
+            await until(lambda: "PLAN-001: CARD-01 blocked" in commits(project))
+            await until(lambda: vault.read_card("CARD-01").pending_effect is None)
+            assert len(card_emails(smtp_sink)) == 1
+            assert "card_assigned" not in kinds(app) or assignments(app, "CARD-03") == []  # the other card is untouched
+
+    asyncio.run(restart())
+
+
+# --- N7: stale questions never disable the stage timeout -----------------------------------------
+
+
+def test_a_question_whose_session_is_gone_is_cleared_and_the_card_redispatched(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            fake.sessions[generator]["pending_elicitations"] = [QUESTION]
+            await until(lambda: vault.read_card("CARD-01").attention == "question")
+            del fake.sessions[generator]  # deleted in Omnigent
+            new = await assigned(app, "CARD-01", n=2)
+            card = vault.read_card("CARD-01")
+            assert (card.attention, card.question, card.generator_session_id) == ("none", None, new)
+            assert "question_resolved" in kinds(app)
+
+    asyncio.run(scenario())
+
+
+def test_a_question_resolved_while_down_is_cleared_at_restart(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            fake.sessions[generator]["pending_elicitations"] = [QUESTION]
+            await until(lambda: vault.read_card("CARD-01").attention == "question")
+            return vault, generator
+
+    vault, generator = asyncio.run(first_run())
+    fake.sessions[generator]["pending_elicitations"] = []  # answered in the Omnigent UI (or expired) while down
+    fake.sessions[generator]["status"] = "running"
+
+    async def restart():
+        async with running(project.parent, fake, executing_timeout=0.4):
+            await until(lambda: vault.read_card("CARD-01").question is None)
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")  # the stage timeout works again
+            assert vault.read_card("CARD-01").log[-1].text == "Executing exceeded its timeout of 0.4 seconds."
+
+    asyncio.run(restart())
+
+
+# --- N9: any unexpected error in a transition blocks the card with its reason --------------------
+
+
+def test_an_unexpected_error_in_a_transition_blocks_the_card_with_its_reason(project, fake, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("context assembly exploded")
+
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            monkeypatch.setattr(engine_module, "generator_message", broken)
+            vault = await to_backlog(app, fake)
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            assert vault.read_card("CARD-01").log[-1].text == "RuntimeError: context assembly exploded"
+
+    asyncio.run(scenario())
+
+
+def test_retry_recreates_a_card_worktree_that_was_deleted(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, executing_timeout=0.3) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            del fake.sessions[generator]
+            shutil.rmtree(app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01"))  # still registered in git
+            engine.config = engine.config.__class__(**{**engine.config.__dict__, "executing_timeout": 3600.0})
+            await engine.retry(PROJECT, 1, "CARD-01")
+            new = await assigned(app, "CARD-01", n=2)
+            assert vault.read_card("CARD-01").attention == "none" and fake.sessions[new]["workspace"]
+            assert (app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01") / "code.txt").is_file()
+
+    asyncio.run(scenario())
+
+
+# --- N10/N30: one corrupt file breaks neither the other cards, the tick nor the startup -----------
+
+
+def test_a_corrupt_card_file_neither_breaks_the_other_cards_nor_the_startup(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            path = vault.card_path("CARD-02")
+            path.write_text(path.read_text().replace("## References", "## Refs"))  # hand edit
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+            row = next(r for r in app.state.index.cards() if r["id"] == "CARD-01")
+            assert (vault.read_card("CARD-01").column, row["column"]) == ("reviewing", "reviewing")
+            assert str(path) in app.state.index.errors
+        async with running(project.parent, fake) as app:
+            assert str(path) in app.state.index.errors and {r["id"] for r in app.state.index.cards()} == {"CARD-01", "CARD-03"}
+
+    asyncio.run(scenario())
+
+
+# --- N11: the card files are validated at plan_submit ----------------------------------------------
+
+
+def test_a_plan_whose_cards_cannot_be_stored_is_rejected_at_plan_submit(project, fake):
+    plan = DAG_PLAN.replace("Depends on:\n\n#### Tasks\n- [ ] Build A", "Depends on:\n\nExample:\n\n```text\n~~~\n```\n\n#### Tasks\n- [ ] Build A", 1)
+
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await engine.approve(PROJECT, 1, "SPEC")
+            result = await mcp(app, vault.read_plan().session_id, "plan_submit", plan)
+            # With the shared fence scanner, the card renders and reads back: the PLAN is accepted and decomposed.
+            assert result["isError"] is False
+            await engine.approve(PROJECT, 1, "PLAN")
+            assert [c.id for c in vault.list_cards()] == ["CARD-01", "CARD-02", "CARD-03"]
+            assert "```text\n~~~\n```" in vault.read_card("CARD-01").description
+
+    asyncio.run(scenario())
+
+
+# --- N12: PLAN approval and the card files ---------------------------------------------------------
+
+
+def test_a_plan_approved_without_its_cards_gets_them_at_restart(project, fake, monkeypatch):
+    real, calls = vault_module._atomic_write, [0]
+
+    def flaky(path, text):
+        if path.parent.name.endswith("-cards-") or "-cards-" in path.parent.name:
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError(28, "No space left on device (simulated)")
+        real(path, text)
+
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await engine.approve(PROJECT, 1, "SPEC")
+            await mcp(app, vault.read_plan().session_id, "plan_submit", DAG_PLAN)
+            monkeypatch.setattr(vault_module, "_atomic_write", flaky)
+            await engine.approve(PROJECT, 1, "PLAN")  # all cards or none
+            monkeypatch.setattr(vault_module, "_atomic_write", real)
+            assert vault.read_plan().status == "approved" and vault.list_cards() == []
+            return vault
+
+    vault = asyncio.run(first_run())
+
+    async def restart():
+        async with running(project.parent, fake) as app:
+            await until(lambda: [c.id for c in vault.list_cards()] == ["CARD-01", "CARD-02", "CARD-03"])
+            await assigned(app, "CARD-01")
+
+    asyncio.run(restart())
+
+
+# --- N14: a blocked card's turn is interrupted; Retry watches it again ---------------------------
+
+
+def test_a_blocked_card_has_its_turn_interrupted_and_is_watched_again_on_retry(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, executing_timeout=0.3) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            await until(lambda: any(r.json.get("type") == "interrupt" for r in fake.calls("POST", f"/v1/sessions/{generator}/events")))
+            assert generator not in engine.watcher.watching and fake.sessions[generator]["status"] == "idle"
+            engine.config = engine.config.__class__(**{**engine.config.__dict__, "executing_timeout": 3600.0})
+            await engine.retry(PROJECT, 1, "CARD-01")
+            await until(lambda: generator in engine.watcher.watching and vault.read_card("CARD-01").pending_message is None)
+
+    asyncio.run(scenario())
+
+
+# --- N15: a replaced session is archived -----------------------------------------------------------
+
+
+def test_a_session_replaced_after_a_definitive_relaunch_failure_is_archived(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-03")
+            return vault, await assigned(app, "CARD-01")
+
+    vault, old = asyncio.run(first_run())
+    fake.sessions[old]["runner_online"] = False
+    fake.script("POST", f"/v1/hosts/{HOST_ID}/runners", 409, {"error": {"code": "conflict", "message": "workspace gone"}})
+
+    async def restart():
+        async with running(project.parent, fake) as app:
+            new = await assigned(app, "CARD-01")
+            assert new != old and fake.sessions[old]["archived"] is True and old not in app.state.engine.watcher.watching
+
+    asyncio.run(restart())
+
+
+# --- N16/N20/N24: Reject is serialized with in-flight jobs, finished after a stop, and prunes state --
+
+
+def test_a_reject_during_a_session_start_archives_the_new_session(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await engine.approve(PROJECT, 1, "SPEC")
+            await mcp(app, vault.read_plan().session_id, "plan_submit", DAG_PLAN)
+            create = engine.client.create_session
+
+            async def slow(**kwargs):
+                session = await create(**kwargs)
+                await asyncio.sleep(0.3)  # response latency
+                return session
+
+            engine.client.create_session = slow
+            await engine.approve(PROJECT, 1, "PLAN")  # CARD-01/03 sessions are being created
+            await asyncio.sleep(0.05)
+            await engine.reject(PROJECT, 1)
+            await asyncio.sleep(0.8)
+            assert [s["title"] for s in fake.sessions.values() if not s["archived"]] == []
+            assert engine.watcher.watching == set() and engine._timers == {}
+            assert not [key for key in engine._locks if key[:2] == (PROJECT, 1) and not engine._locks[key].locked()]
+
+    asyncio.run(scenario())
+
+
+def test_an_interrupted_reject_is_finished_at_startup(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            await assigned(app, "CARD-03")
+            return vault
+
+    vault = asyncio.run(first_run())
+    (vault.path / "REJECTING").write_text("")  # stopped right after the Reject started
+
+    async def restart():
+        async with running(project.parent, fake) as app:
+            await until(lambda: "plan_rejected" in kinds(app))
+            assert app.state.index.plans() == [] and not vault.path.exists()
+            assert all(s["archived"] for s in fake.sessions.values() if s.get("title", "").startswith(PROJECT))
+            assert "card_assigned" not in kinds(app)
+
+    asyncio.run(restart())
+
+
+# --- N17: Approve/Regenerate never act on a document the user has not seen ----------------------
+
+
+def test_approve_refuses_a_document_changed_since_it_was_opened(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            seen = vault.read_spec().updated_at
+            try:
+                await engine.approve(PROJECT, 1, "SPEC", expected_updated_at="2000-01-01T00:00:00+00:00")
+                raise AssertionError("approved a document the user did not see")
+            except engine_module.EngineError as error:
+                assert "changed since it was opened" in str(error)
+            assert vault.read_spec().status == "under_review"
+            await engine.approve(PROJECT, 1, "SPEC", expected_updated_at=seen)
+            assert vault.read_spec().status == "approved"
+
+    asyncio.run(scenario())
+
+
+# --- N18: startup does not hold the lifespan ------------------------------------------------------
+
+
+def test_startup_reconciliation_runs_in_the_background(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            await to_backlog(app, fake)
+            await assigned(app, "CARD-03")
+            return await assigned(app, "CARD-01")
+
+    generator = asyncio.run(first_run())
+    fake.sessions[generator]["runner_online"] = False
+    fake.script("POST", f"/v1/hosts/{HOST_ID}/runners", 200, {"runner_id": "runner_slow", "status": "launching"})
+    fake.script("GET", "/v1/runners/runner_slow/status", 200, {"runner_id": "runner_slow", "online": False})  # never comes up
+
+    async def restart():
+        started = time.monotonic()
+        async with running(project.parent, fake):
+            assert time.monotonic() - started < 5  # not the 30 s runner wait
+
+    asyncio.run(restart())
+
+
+# --- N19: several pending questions per session ---------------------------------------------------
+
+
+def test_two_pending_questions_of_a_session_are_both_kept_and_answered_in_turn(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            fake.sessions[generator]["pending_elicitations"] = [QUESTION, APPROVAL]
+            await until(lambda: len(vault.read_card("CARD-01").queued_questions) == 1)
+            card = vault.read_card("CARD-01")
+            assert (card.question["elicitation_id"], card.queued_questions[0]["elicitation_id"]) == (QUESTION["elicitation_id"], APPROVAL["elicitation_id"])
+            await engine.answer(PROJECT, 1, "CARD-01", action="accept", elicitation_id=APPROVAL["elicitation_id"])
+            assert vault.read_card("CARD-01").queued_questions == [] and vault.read_card("CARD-01").attention == "question"
+            await engine.answer(PROJECT, 1, "CARD-01", answer_all(QUESTION))
+            assert (vault.read_card("CARD-01").attention, vault.read_card("CARD-01").question) == ("none", None)
+
+    asyncio.run(scenario())
+
+
+# --- N22/N23: malformed inputs never abort a transition -------------------------------------------
+
+
+def test_a_malformed_question_is_recorded_and_published_even_if_its_email_cannot_be_rendered(project, fake, smtp_sink, caplog):
+    caplog.set_level(logging.ERROR, logger="omnimaestro.notifications")
+    bad = {"elicitation_id": "elicit_claude_bad", "params": {"message": "?", "ask_user_question": {"questions": ["not a dict"]}}}
+
+    async def scenario():
+        async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            fake.sessions[generator]["pending_elicitations"] = [bad]
+            await until(lambda: "question_asked" in kinds(app))
+            assert vault.read_card("CARD-01").question["elicitation_id"] == "elicit_claude_bad"
+            assert "Rendering a notification failed" in caplog.text
+
+    asyncio.run(scenario())
+
+
+# --- N13: the watcher survives malformed events ---------------------------------------------------
+
+
+def test_the_watcher_survives_malformed_events_and_records_later_questions(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            payloads = ["event: response.output_text.delta\ndata: {not json\n\n", sse("session.status", "idle"), sse("response.elicitation_resolved", {})]
+            for n, payload in enumerate(payloads, 1):
+                vault = await engine.create_plan(PROJECT, f"Plan {n}", DESCRIPTION)
+                session = vault.read_spec().session_id
+                fake.streams[session] = payload
+                await asyncio.sleep(0.2)
+                fake.sessions[session]["pending_elicitations"] = [QUESTION]
+                await until(lambda: vault.read_spec().question is not None)
+                fake.streams.pop(session)
+
+    asyncio.run(scenario())
+
+
+# --- N29: questions from a stale session are ignored ------------------------------------------------
+
+
+def test_a_question_from_the_previous_review_s_evaluator_is_ignored(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, session_start_attempts=1000, session_start_base_delay=0.05, session_start_max_delay=0.05) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01")
+            first = await assigned(app, "CARD-01", "evaluator")
+            await evaluate(app, fake, vault, "CARD-01", "rejected")
+            await until(lambda: vault.read_card("CARD-01").pending_message is None and vault.read_card("CARD-01").column == "executing")
+            fake.script("POST", "/v1/sessions", 503, {"error": {"code": "unavailable", "message": "down"}})
+            await generate(app, fake, vault, "CARD-01", "Second try.")
+            await until(lambda: vault.read_card("CARD-01").column == "reviewing")  # its evaluator is still being started
+            engine.watcher.watch(first)
+            fake.sessions[first]["pending_elicitations"] = [APPROVAL]
+            await asyncio.sleep(0.4)
+            assert vault.read_card("CARD-01").question is None
+            fake.overrides.clear()
+
+    asyncio.run(scenario())

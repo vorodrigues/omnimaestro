@@ -37,6 +37,7 @@ class StreamEvent:
         """`session.status` idle for a Claude response marks the end of an agent turn."""
         return (
             self.event == "session.status"
+            and isinstance(self.data, dict)
             and self.data.get("status") == "idle"
             and str(self.data.get("response_id") or "").startswith("resp_claude_")
         )
@@ -181,7 +182,12 @@ class OmnigentClient:
                             payload = "\n".join(data)
                             if payload == "[DONE]":
                                 return
-                            yield StreamEvent(event, json.loads(payload))
+                            try:
+                                decoded = json.loads(payload)
+                            except ValueError:
+                                decoded = None  # a malformed event is skipped, never the end of the stream
+                            if decoded is not None:
+                                yield StreamEvent(event, decoded)
                         event, data = "message", []
                     elif line.startswith(":"):
                         continue  # SSE comment
@@ -194,6 +200,10 @@ class OmnigentClient:
                             data.append(value)
         except httpx.TransportError as error:
             raise OmnigentError(f"Omnigent GET {path} failed: {error!r}") from error
+
+    async def interrupt(self, session_id: str) -> dict:
+        """Cancel the session's active turn, if any (Omnigent publishes `session.interrupted`)."""
+        return await self._request("POST", f"/v1/sessions/{session_id}/events", json={"type": "interrupt"})
 
     async def archive_session(self, session_id: str) -> dict:
         return await self._request("PATCH", f"/v1/sessions/{session_id}", json={"archived": True})

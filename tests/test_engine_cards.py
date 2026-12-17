@@ -12,7 +12,7 @@ from fake_omnigent import HOST_ID
 from omnimaestro.agent_context import evaluator_message, generator_message, planner_message, rebase_message, rejection_message, retry_message, specifier_message
 from omnimaestro.agents import EVALUATOR, GENERATOR, PLANNER, SPECIFIER
 from omnimaestro.gitops import GitError
-from omnimaestro.engine import EngineError, SessionStartError, _set, parse_final_json
+from omnimaestro.engine import EngineError, _set, parse_final_json
 from omnimaestro.omnigent import OmnigentError
 from omnimaestro.omnigent_client import OmnigentAPIError
 from omnimaestro.vault import LogEntry
@@ -283,6 +283,7 @@ def test_three_rejections_block_the_card_with_one_email_and_retry_resets_iterati
             with pytest.raises(EngineError, match="not blocked"):
                 await engine.retry(PROJECT, 1, "CARD-03")
             await engine.retry(PROJECT, 1, "CARD-01", "  Use the other approach.  ")
+            await until(lambda: vault.read_card("CARD-01").pending_message is None)  # delivered in the background
             card = vault.read_card("CARD-01")
             assert (card.column, card.iteration, card.attention, card.generator_session_id) == ("executing", 0, "none", generator)
             assert messages(fake, generator)[-1] == retry_message(card, "Use the other approach.")
@@ -338,10 +339,10 @@ def test_a_final_json_diverging_from_the_mcp_calls_prevails_and_is_logged(projec
             vault = await to_backlog(app, fake)
             generator = await assigned(app, "CARD-01")
 
-            # A turn that ends in prose (e.g. a chat answer) does not move the card.
+            # A turn that ends in prose does not move the card: the generator is asked for its final JSON again.
             fake.reply(generator, "I am still working on it.")
-            await until(lambda: "without a valid final JSON; the card stays in Executing" in caplog.text)
-            assert vault.read_card("CARD-01").column == "executing"
+            await until(lambda: len(messages(fake, generator)) == 2)
+            assert messages(fake, generator)[-1].startswith("# Omnimaestro: final answer missing") and vault.read_card("CARD-01").column == "executing"
             await app.state.engine.chat(PROJECT, 1, "CARD-01", "Please finish the card.")
 
             # The generator: card_submit and the (fenced) final JSON disagree.
@@ -364,7 +365,7 @@ def test_a_final_json_diverging_from_the_mcp_calls_prevails_and_is_logged(projec
             assert "C1: the card_set_criterion evidence differs" in caplog.text
 
             # A final JSON without card_submit still prevails.
-            await until(lambda: len(messages(fake, generator)) == 3)  # first message, chat, rejection
+            await until(lambda: len(messages(fake, generator)) == 4)  # first message, re-prompt, chat, rejection
             await generate(app, fake, vault, "CARD-01", "Fixed.", submit=False)
             await assigned(app, "CARD-01", "evaluator", 2)
             assert "card_submit was not called" in caplog.text
@@ -472,6 +473,7 @@ def test_a_stage_timeout_blocks_the_card_but_not_while_a_question_is_pending(pro
             await until(lambda: vault.read_card("CARD-03").attention == "blocked")
 
             await engine.retry(PROJECT, 1, "CARD-01")
+            await until(lambda: vault.read_card("CARD-01").pending_message is None)
             await generate(app, fake, vault, "CARD-01")
             await assigned(app, "CARD-01", "evaluator")
             await until(lambda: vault.read_card("CARD-01").attention == "blocked")
@@ -534,6 +536,7 @@ def test_a_session_whose_runner_went_offline_is_relaunched_not_redispatched(proj
     async def first_run():
         async with running(project.parent, fake) as app:
             vault = await to_backlog(app, fake, plan=DAG_PLAN)
+            await assigned(app, "CARD-03")
             return vault, await assigned(app, "CARD-01")
 
     vault, a = asyncio.run(first_run())
@@ -558,10 +561,10 @@ def test_a_restart_restarts_a_missing_specifier_or_planner_once(project, fake):
             second = await engine.create_plan(PROJECT, "Second", "Plan two.")
             await mcp(app, second.read_spec().session_id, "spec_submit", SPEC_BODY)
             fake.script("POST", "/v1/sessions", 500, {"error": {"code": "internal", "message": "boom"}})
-            with pytest.raises(SessionStartError):
-                await engine.approve(PROJECT, 1, "SPEC")  # approved and committed, but no planner
-            with pytest.raises(SessionStartError):
-                await engine.create_plan(PROJECT, TITLE, DESCRIPTION)  # PLAN-002 without a specifier
+            await engine.approve(PROJECT, 1, "SPEC")  # approved and committed, but no planner (its start keeps failing)
+            await engine.create_plan(PROJECT, TITLE, DESCRIPTION)  # PLAN-002 without a specifier
+            await asyncio.sleep(0.2)  # the background retries fail too
+            assert second.read_plan() is None and app.state.registry.plan_vault(PROJECT, 2).read_spec().session_id is None
             return second
 
     second = asyncio.run(first_run())
@@ -624,7 +627,8 @@ def test_a_restart_while_the_next_evaluator_is_starting_never_applies_the_previo
             engine = app.state.engine
             # The previous evaluator ends a turn again (its verdict is still its last message): ignored.
             engine.watcher.watch(first)
-            await until(lambda: any(session == first for session, _ in engine._inflight))  # waits for the card lock
+            ignored = "turn end of evaluator " + first + " ignored"
+            await until(lambda: any(session == first for session, _ in engine._inflight) or ignored in caplog.text)
             await asyncio.sleep(0.2)
             assert vault.read_card("CARD-01").iteration == 1
             before = len([r for r in fake.calls("POST", "/v1/sessions") if r.json["agent_id"] == app.state.omnigent.agent_ids[EVALUATOR]])
@@ -854,7 +858,7 @@ def test_a_transient_omnigent_error_at_the_startup_check_keeps_the_card_watched_
     async def second_run():
         async with running(project.parent, fake) as app:
             engine = app.state.engine
-            assert generator in engine.watcher.watching and (PROJECT, 1, "CARD-03") in engine._timers
+            await until(lambda: generator in engine.watcher.watching and (PROJECT, 1, "CARD-03") in engine._timers)
             await asyncio.sleep(0.3)
             assert vault.read_card("CARD-03").column == "executing"
             fake.overrides.clear()
@@ -1139,8 +1143,9 @@ def test_a_transient_error_sending_the_specifier_first_message_is_retried(projec
     async def scenario():
         async with running(project.parent, fake) as app:
             fail_next_send(app, fake, SPECIFIER)
-            vault = await app.state.engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            vault = await app.state.engine.create_plan(PROJECT, TITLE, DESCRIPTION)  # returns: the retries run in the background
             specifier = vault.read_spec().session_id
+            await until(lambda: messages(fake, specifier))
             worktree = app.state.registry.gits[PROJECT].plan_worktree(1)
             assert messages(fake, specifier) == [specifier_message(app.state.registry.projects[PROJECT], vault, worktree, TITLE, DESCRIPTION)]
 
@@ -1193,20 +1198,21 @@ def test_a_restart_replaces_a_planner_session_that_is_gone(project, fake):
     asyncio.run(second_run())
 
 
-def test_regenerate_whose_instructions_cannot_be_delivered_leaves_the_document_under_review(project, fake):
+def test_regenerate_whose_instructions_cannot_be_delivered_keeps_them_owed_until_delivered(project, fake):
     async def scenario():
-        async with running(project.parent, fake, session_start_attempts=2) as app:
+        async with running(project.parent, fake, session_start_attempts=2, tick_interval=0.1) as app:
             engine = app.state.engine
             vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
             specifier = vault.read_spec().session_id
             await mcp(app, specifier, "spec_submit", SPEC_BODY)
             fake.script("POST", f"/v1/sessions/{specifier}/events", 503, {"error": {"code": "unavailable", "message": "down"}})
-            with pytest.raises(OmnigentAPIError):
-                await engine.regenerate(PROJECT, 1, "SPEC", "Add retries.")
-            assert vault.read_spec().status == "under_review"  # Approve and Regenerate still apply
+            await engine.regenerate(PROJECT, 1, "SPEC", "Add retries.")  # the user is not held through the backoff
+            spec = vault.read_spec()
+            assert (spec.status, spec.pending_message) == ("under_development", "Add retries.")  # never lost
+            await asyncio.sleep(0.3)
             fake.overrides.clear()
-            await engine.regenerate(PROJECT, 1, "SPEC", "Add retries.")
-            assert vault.read_spec().status == "under_development" and messages(fake, specifier)[-1] == "Add retries."
+            await until(lambda: vault.read_spec().pending_message is None)  # delivered by the background job or the tick
+            assert messages(fake, specifier)[-1] == "Add retries."  # the 503 attempts are recorded by the fake too
 
     asyncio.run(scenario())
 

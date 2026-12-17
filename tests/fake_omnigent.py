@@ -133,6 +133,9 @@ class FakeOmnigent:
                 return 200, session
             if rest == ["items"]:
                 return 200, {"object": "list", "data": session.get("items", []), "has_more": False}
+            if rest == ["events"] and request.json.get("type") == "interrupt":
+                session["status"] = "idle"
+                return 200, {"queued": False}
             if rest == ["events"]:
                 message = {"id": "item_" + uuid.uuid4().hex, "type": "message", "role": "user", "content": request.json["data"]["content"]}
                 session["items"] = [*session.get("items", []), message]

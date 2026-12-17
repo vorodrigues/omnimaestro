@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from email.message import EmailMessage
@@ -26,6 +27,7 @@ log = logging.getLogger(__name__)
 
 SUBJECT_PREFIX = "[Omnimaestro]"
 SMTP_TIMEOUT = 30  # seconds
+SEND_ATTEMPTS, SEND_RETRY_DELAY = 3, 1.0  # transient SMTP failures: bounded retries, linear backoff (seconds)
 
 
 @dataclass(frozen=True)
@@ -214,11 +216,25 @@ class Notifier:
         if not self.channels:
             return None
         # Rendered now: later changes to the caller's objects do not leak into the notification.
-        return self._executor.submit(self._send, render())
+        try:
+            notification = render()
+        except Exception:  # e.g. a malformed agent question: the caller's transition goes on
+            log.exception("Rendering a notification failed; it is not sent")
+            return None
+        return self._executor.submit(self._send, notification)
 
     def _send(self, notification: Notification) -> None:
         for channel in self.channels:
-            try:
-                channel.send(notification)
-            except Exception:
-                log.exception("Notification %r failed on %s", notification.subject, type(channel).__name__)
+            for attempt in range(1, SEND_ATTEMPTS + 1):
+                try:
+                    channel.send(notification)
+                    break
+                except (OSError, smtplib.SMTPException) as error:  # transient SMTP/network failures are retried
+                    if attempt == SEND_ATTEMPTS:
+                        log.exception("Notification %r failed on %s", notification.subject, type(channel).__name__)
+                    else:
+                        log.warning("Notification %r failed on %s (attempt %d of %d): %s", notification.subject, type(channel).__name__, attempt, SEND_ATTEMPTS, error)
+                        time.sleep(SEND_RETRY_DELAY * attempt)
+                except Exception:
+                    log.exception("Notification %r failed on %s", notification.subject, type(channel).__name__)
+                    break
