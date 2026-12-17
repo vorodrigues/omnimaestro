@@ -187,8 +187,10 @@ class ProjectGit:
         if not plan.path.resolve().is_relative_to(worktree):
             raise GitError(f"{plan.id}: {plan.path} is not in the Plan worktree {worktree}")
         relative = plan.path.resolve().relative_to(worktree).as_posix()
-        # No vault write (atomic temp file + replace) may run while git stages the vault. Lock order: vault, then git.
-        with VAULT_LOCK, _LOCK:
+        # No vault write (atomic temp file + replace) may run while git stages and commits the vault. Lock order: git,
+        # then vault: the vault lock is never held while waiting for git (slow worktree or Reject work), so a vault
+        # writer (the engine authority on the event loop) waits only for this add and commit.
+        with _LOCK, VAULT_LOCK:
             _run(worktree, "add", "--all", "--", relative)
             if _run(worktree, "diff", "--cached", "--quiet", "--", relative, check=False).returncode == 0:
                 return None

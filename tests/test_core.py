@@ -843,3 +843,49 @@ def test_a_restart_reads_the_live_sessions_again_without_asking_twice(project, f
     vault, specifier = asyncio.run(first_run())
     asyncio.run(second_run())
     assert len(smtp_sink.messages) == 1 and len(messages(fake, specifier)) == 1
+
+
+SLOW_GIT = """#!/bin/sh
+# `git worktree add` of PLAN-003 takes 4 s (e.g. a large checkout); every other git call is the real one.
+case "$*" in
+  *"worktree add"*plan-003*) touch "{marker}"; sleep 4 ;;
+esac
+exec "{git}" "$@"
+"""
+
+
+def test_slow_git_work_never_blocks_the_authority_behind_an_owed_commit(project, fake, tmp_path, monkeypatch):
+    import os
+    import shutil
+
+    bin_dir, marker = tmp_path / "slow-git", tmp_path / "slow-git-started"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text(SLOW_GIT.format(marker=marker, git=shutil.which("git")))
+    (bin_dir / "git").chmod(0o755)
+
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            engine = app.state.engine
+            third = await engine.create_plan(PROJECT, "Third", DESCRIPTION)  # PLAN-001: answers while git is slow
+            second = await engine.create_plan(PROJECT, "Second", DESCRIPTION)  # PLAN-002: its approval commit is owed
+            specifiers = [await briefed(third, "SPEC"), await briefed(second, "SPEC")]
+            await mcp(app, specifiers[1], "spec_submit", SPEC_BODY)
+            monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+            creating = asyncio.create_task(engine.create_plan(PROJECT, "Slow", DESCRIPTION))  # PLAN-003: git holds its lock for 4 s
+            await until(marker.exists)
+            await engine.approve(PROJECT, 2, "SPEC")
+            await until(lambda: any(e.startswith("commit-") for e in engine.inflight))
+            # The loop itself must stay free: a frozen authority write would freeze this sleep and the MCP call.
+            started = time.monotonic()
+            await asyncio.sleep(0.1)
+            assert (await mcp(app, specifiers[0], "spec_submit", SPEC_BODY))["isError"] is False
+            mcp_latency = time.monotonic() - started
+            started = time.monotonic()
+            await engine.regenerate(PROJECT, 1, "SPEC", "More detail.")
+            action_latency = time.monotonic() - started
+            await creating
+            await until(lambda: out(project, "rev-list", "--count", "main..omnimaestro/plan-002") == "1")
+            return mcp_latency, action_latency
+
+    mcp_latency, action_latency = asyncio.run(scenario())
+    assert mcp_latency < 1.0 and action_latency < 1.0, (mcp_latency, action_latency)

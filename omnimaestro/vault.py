@@ -885,9 +885,10 @@ def used_plan_numbers(project_dir: Path) -> set[int]:
 
 def allocate_plan_number(project_dir: Path) -> int:
     """Next Plan number, colliding with no existing Plan nor with numbers already allocated by this process."""
+    used = used_plan_numbers(project_dir)  # git reads, outside the vault lock (vault writers never wait for git)
     with _LOCK:
         reserved = _reserved_numbers.setdefault(project_dir.resolve(), set())
-        number = max(used_plan_numbers(project_dir) | reserved, default=0) + 1
+        number = max(used | reserved, default=0) + 1
         reserved.add(number)
         return number
 
