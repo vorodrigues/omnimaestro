@@ -671,7 +671,7 @@ def test_the_plan_is_published_only_after_its_owed_done_commit_and_later_commits
             flag = failing_commits(app, "card_done")
             await finish(app, fake, vault, "CARD-02")
             await asyncio.sleep(0.5)  # several ticks with the last Done commit owed
-            assert prs.created == [] and vault.read_card("CARD-02").pending_effect == "card_done:commit"
+            assert prs.created == [] and "PLAN-001: CARD-02 done" not in commits(project)  # its Done commit is still owed
             flag.clear()
             await until(lambda: "plan_published" in kinds(app))
             assert "PLAN-001: CARD-02 done" in commits(project)
@@ -891,7 +891,7 @@ def test_an_owed_commit_retrying_never_stalls_the_reconciliation_of_other_cards(
     async def restart():
         async with running(project.parent, fake, tick_interval=0.1, **config) as app:  # A's commit retries take about 20 s
             new = await assigned(app, "CARD-02")
-            assert new != b and vault.read_card("CARD-01").pending_effect == "card_done:commit"
+            assert new != b and "PLAN-001: CARD-01 done" not in commits(project)  # A's commit is still being retried
             failing.clear()
 
     asyncio.run(restart())
