@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from omnimaestro.index import Index, default_index_path
-from omnimaestro.vault import LogEntry, PlanVault, plan_dirs
+from omnimaestro.vault import LogEntry, OwedEffect, PlanVault, plan_dirs
 from plan_samples import VALID_PLAN
 
 
@@ -22,7 +22,8 @@ def build_vaults(base: Path, index: Index) -> None:
     executing.create_cards()
     executing.update_card("CARD-01", lambda card: (setattr(card, "column", "executing"), setattr(card, "generator_session_id", "gen-1")))
     executing.add_log_entry("CARD-01", LogEntry(0, "generator", "done"))
-    executing.update_card("CARD-02", lambda card: setattr(card, "attention", "blocked"))
+    blocked = [OwedEffect("interrupt", "interrupt-1", 0, {"session_id": "gen-2"}), OwedEffect("email", "email-1", 0, {"kind": "card_blocked"})]
+    executing.update_card("CARD-02", lambda card: (setattr(card, "attention", "blocked"), setattr(card, "owed", blocked)))
 
 
 def snapshot(index: Index) -> tuple:
@@ -47,6 +48,7 @@ def test_index_follows_vault_writes(tmp_path):
         ("CARD-03", "backlog", "none", ["CARD-01", "CARD-02"], None),
     ]
     assert all(c["updated_at"] for c in cards)
+    assert [(c["interrupt_owed"], c["owed"]) for c in cards] == [(0, 0), (1, 1), (0, 0)]
 
 
 def test_deleting_and_rebuilding_the_index_gives_the_same_query_results(tmp_path):

@@ -176,6 +176,28 @@ def test_code_only_card_is_merged_without_touching_the_vault(project, pgit, plan
     assert out(plan_worktree, "status", "--porcelain") == f"M {PLAN_VAULT}/cards/CARD-01-fundacao-do-pacote.md"
 
 
+@pytest.mark.edge
+def test_failing_project_hooks_and_staged_vault_leftovers_never_stop_the_engine_commits_and_merges(project, pgit, plan):
+    hooks = project / ".git" / "hooks"
+    for name in ("pre-commit", "commit-msg", "pre-merge-commit"):
+        (hooks / name).write_text("#!/bin/sh\nexit 1\n")
+        (hooks / name).chmod(0o755)
+    approve(plan, pgit)
+    card = pgit.create_card_worktree(1, "CARD-01")
+    (card / "new.txt").write_text("new\n")
+    out(card, "add", "-A")
+    out(card, "-c", "core.hooksPath=/dev/null", "-c", "user.name=Gen", "-c", "user.email=gen@localhost", "commit", "-q", "-m", "card work")
+    plan_worktree = pgit.plan_worktree(1)
+    plan.update_card("CARD-01", lambda c: setattr(c, "column", "reviewing"))
+    out(plan_worktree, "add", "--all", "--", PLAN_VAULT)  # left staged, as by a crash in the middle of a vault commit
+
+    assert pgit.merge_card(1, "CARD-01").merged
+    assert pgit.commit_vault(plan, "card_merged", "CARD-01") is not None
+    assert out(plan_worktree, "log", "-2", "--first-parent", "--format=%s").splitlines() == ["PLAN-001: CARD-01 merged", "PLAN-001: merge CARD-01"]
+    assert out(plan_worktree, "log", "-1", "--format=%s", "HEAD^^2") == "card work"
+    assert out(plan_worktree, "status", "--porcelain") == ""
+
+
 def test_conflicting_cards_are_detected_and_the_plan_worktree_stays_clean(project, pgit, plan):
     approve(plan, pgit)
     first, second = pgit.create_card_worktree(1, "CARD-01"), pgit.create_card_worktree(1, "CARD-02")

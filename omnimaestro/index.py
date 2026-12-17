@@ -97,7 +97,7 @@ class Index:
              spec.status, spec.session_id, spec.updated_at,
              doc and doc.status, doc and doc.session_id, doc and doc.updated_at,
              spec.title, spec.attention, doc and doc.attention,
-             int(any(d is not None and (d.pending_effect or d.pending_email) for d in (spec, doc)))),
+             int(any(d is not None and bool(d.owed) for d in (spec, doc)))),
         )
         for card_path in sorted(plan.cards_dir.glob("CARD-*.md")) if plan.cards_dir.is_dir() else []:
             try:
@@ -109,7 +109,7 @@ class Index:
                 "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project, plan.number, card.id, card.title, str(card_path), card.column, card.attention, json.dumps(card.depends_on),
                  card.iteration, card.branch, card.generator_session_id, json.dumps(card.evaluator_session_ids), card.updated_at,
-                 int(card.awaiting_slot), int(card.pending_interrupt is not None), int(card.pending_effect is not None or card.pending_email is not None)),
+                 int(card.awaiting_slot), int(any(e.type == "interrupt" for e in card.owed)), int(bool(card.owed))),
             )
 
     def _skip(self, path: str, error: Exception) -> None:

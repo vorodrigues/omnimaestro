@@ -127,6 +127,20 @@ def test_title_attention_and_pending_question_are_optional_frontmatter(project):
     assert "question" not in frontmatter(plan.card_path("CARD-02"))
 
 
+@pytest.mark.edge
+def test_a_write_interrupted_before_its_rename_leaves_the_file_as_it_was(plan, monkeypatch):
+    plan.write_spec(body="# SPEC\n\nFirst.\n")
+    before = plan.spec_path.read_text()
+
+    def crash(src, dst):
+        raise OSError("crash before the rename")
+
+    monkeypatch.setattr("omnimaestro.vault.os.replace", crash)
+    with pytest.raises(OSError):
+        plan.write_spec(body="# SPEC\n\nSecond.\n")
+    assert plan.spec_path.read_text() == before and plan.read_spec().body == "# SPEC\n\nFirst.\n"
+
+
 def test_card_round_trip_preserves_frontmatter_and_body(plan):
     approve_spec_and_plan(plan)
     plan.create_cards()

@@ -34,6 +34,7 @@ class Executors:
         # Messages owed by this process and not sent yet go out at once; any other (sent once, or owed before a
         # restart) is checked first, so a message that may have arrived is never sent twice.
         self.fresh: set[str] = set()
+        self.archived: set[str] = set()  # sessions this process archived or is archiving: never adopted
 
     async def run(self, effect: Effect):
         return await getattr(self, f"_{type(effect).__name__}")(effect)
@@ -53,9 +54,17 @@ class Executors:
             await asyncio.to_thread(self.registry.gits[project].create_card_worktree, number, label)
         if project not in self.setup.project_ids:
             self.setup.project_ids[project] = await self.client.ensure_project(project)
+        agent_id, key = self.setup.agent_ids[effect.agent], session_key(project, number, label)
+        found = await self.client.find_sessions(key, agent_id=agent_id, created_after=effect.since)
+        orphans = [row["id"] for row in found if row["id"] not in effect.known and row["id"] not in self.archived]
+        if orphans:  # newest first: adopt it (it never got a message), archive the others
+            for orphan in orphans[1:]:
+                await self._Archive(Archive(orphan))
+            log.warning("Session %s labelled %s was never recorded; adopted", orphans[0], key)
+            return orphans[0]
         session = await self.client.create_session(
-            agent_id=self.setup.agent_ids[effect.agent], project_id=self.setup.project_ids[project], host_id=self.setup.host_id,
-            workspace=effect.workspace, title=effect.title, key=session_key(project, number, label),
+            agent_id=agent_id, project_id=self.setup.project_ids[project], host_id=self.setup.host_id,
+            workspace=effect.workspace, title=effect.title, key=key,
         )
         return session["id"]
 
@@ -167,6 +176,7 @@ class Executors:
             raise
 
     async def _Archive(self, effect: Archive) -> None:
+        self.archived.add(effect.session_id)
         try:
             await self.client.archive_session(effect.session_id)
         except OmnigentAPIError as error:
@@ -176,6 +186,7 @@ class Executors:
     async def _RejectPlan(self, effect: RejectPlan) -> list[str]:
         project, number = effect.plan
         sessions = list(effect.sessions)
+        self.archived.update(sessions)
         for session in sessions:
             try:
                 await self.client.archive_session(session)

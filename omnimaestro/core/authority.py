@@ -47,8 +47,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +168,13 @@ def _set_questions(document: Document, questions: list[dict]) -> None:
         document.attention = "question" if questions else "none"
 
 
+def _epoch(stamp: str | None) -> float | None:
+    try:
+        return datetime.fromisoformat(stamp).timestamp() if stamp else None
+    except ValueError:
+        return None
+
+
 def _owe(effect_type: str, gen: int, **data) -> OwedEffect:
     effect_id = new_stable_id() if effect_type == "message" else f"{effect_type}-{secrets.token_hex(6)}"
     return OwedEffect(effect_type, effect_id, gen, data)
@@ -203,6 +212,7 @@ class Engine:
         self.backoff: dict[str, Backoff] = {}
         self.leases: dict[Key, str] = {}  # target -> why it holds an agent slot (start | answer | replacement)
         self.clocks: dict[Key, list] = {}  # card -> stage clock [column, seconds consumed, running since]
+        self.clock: Callable[[], float] = time.monotonic  # time of the stage clocks (tests set a fake one)
         self.rejecting: set[PlanKey] = set()
         self.on_step: Callable[[Message], None] | None = None  # observer of each applied message (tests)
         self._hinted: set[str] = set()
@@ -620,7 +630,9 @@ class Engine:
         _, agent = ROLES[label]
         title = f"{view.project} {view.vault.id} {label}: {view.spec.title or view.vault.slug}"
         worktree = self.registry.gits[view.project].plan_worktree(view.number)
-        return StartSession((view.project, view.number, label), view.document(label).gen, agent, worktree, title)
+        document = view.document(label)
+        known = frozenset(filter(None, [document.session_id, document.briefed_session]))
+        return StartSession((view.project, view.number, label), document.gen, agent, worktree, title, known, _epoch(view.spec.created_at))
 
     def _reconcile_card(self, view: PlanView, card: Card, observed: dict[str, Observe]) -> None:
         """Stage timeout, then what the card's files ask for: the merge of an approved card, its session start, or the
@@ -649,7 +661,7 @@ class Engine:
         if card.column not in ACTIVE_COLUMNS or card.attention == "blocked":
             self.clocks.pop(key, None)
             return card
-        current, clock = self._loop.time(), self.clocks.get(key)
+        current, clock = self.clock(), self.clocks.get(key)
         if clock is None or clock[0] != card.column:
             clock = self.clocks[key] = [card.column, 0.0, None]  # column, seconds consumed, running since
         runs = working(card) and current_session(card) is not None
@@ -667,7 +679,8 @@ class Engine:
         review = f" review {len(card.evaluator_session_ids) + 1}" if role == EVALUATOR else ""
         title = f"{view.project} {view.vault.id} {card.id}{review}: {card.title}"
         worktree = self.registry.gits[view.project].card_worktree(view.number, card.id)
-        return StartSession((view.project, view.number, card.id), card.gen, CARD_AGENTS[role], worktree, title)
+        known = frozenset(filter(None, [card.generator_session_id, *card.evaluator_session_ids, *card.briefed_sessions]))
+        return StartSession((view.project, view.number, card.id), card.gen, CARD_AGENTS[role], worktree, title, known, _epoch(view.spec.created_at))
 
     def _dispatch_card(self, view: PlanView, card_id: str, what: str) -> Card:
         """A free slot: a Backlog card moves to Executing, or a retried card resumes."""

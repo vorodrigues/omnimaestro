@@ -261,7 +261,8 @@ def test_smtp_channel_applies_starttls_and_login(monkeypatch):
     assert calls == [("connect", "smtp.example.com", 587), ("starttls",), ("login", "maestro", "s3cret"), ("send", "me@example.com"), ("quit",)]
 
 
-def test_a_failing_send_is_logged_never_raises_and_its_future_reports_the_failure(caplog):
+def test_a_failing_send_is_logged_never_raises_and_its_future_reports_the_failure(caplog, monkeypatch):
+    monkeypatch.setattr("omnimaestro.notifications.SEND_RETRY_DELAY", 0.0)  # the retries, without their real waits
     unreachable = SmtpConfig("127.0.0.1", free_port(), None, None, "omnimaestro@example.com", "me@example.com", starttls=False)
     notifier = Notifier(BASE_URL, [SmtpChannel(unreachable)])
 

@@ -269,7 +269,7 @@ class FakeOmnigent:
 
     def start(self, port: int = 0) -> str:
         self.server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self))
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()  # quick shutdown
         return f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def stop(self) -> None:

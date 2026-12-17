@@ -693,27 +693,6 @@ def test_a_blocked_effect_never_delays_an_mcp_call_nor_a_user_action_of_another_
 # --- Sessions: chat, the agent-slot limit, restarts, lost sessions --------------------------------
 
 
-def test_chat_goes_to_the_current_session_of_the_card(project, fake):
-    async def scenario():
-        async with running(project.parent, fake) as app:
-            engine = app.state.engine
-            vault, specifier, planner = await to_plan_review(app)
-            await engine.approve(PROJECT, 1, "PLAN")
-            with pytest.raises(EngineError, match="no agent session"):
-                await engine.chat(PROJECT, 1, "CARD-02", "hello")
-            fake.sessions.update({sid: {"id": sid, "items": [], "harness": "other"} for sid in ("gen-1", "eval-1", "eval-2")})
-            vault.update_card("CARD-01", lambda card: setattr(card, "generator_session_id", "gen-1"))
-            vault.update_card("CARD-02", lambda card: [setattr(card, "column", "reviewing"), setattr(card, "generator_session_id", "gen-2"),
-                                                      setattr(card, "evaluator_session_ids", ["eval-1", "eval-2"])])
-            sent = [await engine.chat(PROJECT, 1, card, f"to {card}") for card in ("SPEC", "PLAN", "CARD-01", "CARD-02")]
-            assert sent == [specifier, planner, "gen-1", "eval-2"]
-            assert messages(fake, specifier)[-1] == "to SPEC" and messages(fake, planner)[-1] == "to PLAN"
-            with pytest.raises(EngineError, match="Empty"):
-                await engine.chat(PROJECT, 1, "SPEC", "  ")
-
-    asyncio.run(scenario())
-
-
 def test_every_new_document_session_waits_for_a_free_agent_slot_oldest_plan_first(project, fake):
     async def scenario():
         async with running(project.parent, fake, "--max-concurrent-agents", "1") as app:

@@ -23,7 +23,7 @@ class SmtpSink:
         self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         self.host, self.port = self._server.server_address
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()  # quick shutdown
 
     def close(self) -> None:
         self._server.shutdown()

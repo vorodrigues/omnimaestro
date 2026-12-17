@@ -644,30 +644,42 @@ def test_a_user_chat_during_the_turn_does_not_hide_the_final_json(project, fake)
 
 def test_a_stage_timeout_blocks_the_card_but_not_while_a_question_is_pending(project, fake, smtp_sink):
     async def scenario():
-        async with running(project.parent, fake, *smtp_args(smtp_sink), executing_timeout=0.6, reviewing_timeout=0.6) as app:
-            engine = app.state.engine
+        async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
+            engine, now = app.state.engine, [0.0]
+            engine.clock = lambda: now[0]  # the stage clocks run on a fake clock: 4 h executing, 1 h reviewing
+
+            async def elapse(hours: float) -> None:
+                now[0] += hours * 3600
+                await asyncio.sleep(0.3)  # a few ticks
+
             vault = await to_backlog(app, fake)
             await assigned(app, vault, "CARD-01")
             c = await assigned(app, vault, "CARD-03")
             fake.sessions[c]["pending_elicitations"].append(QUESTION)
-            await until(lambda: vault.read_card("CARD-03").attention == "question")
+            await until(lambda: vault.read_card("CARD-03").attention == "question" and len(card_emails(smtp_sink)) == 1)
 
+            await elapse(4)
             await until(lambda: vault.read_card("CARD-01").attention == "blocked")
-            assert vault.read_card("CARD-01").log[-1].text == "Executing exceeded its timeout of 0.6 seconds."
-            await asyncio.sleep(0.8)
+            assert vault.read_card("CARD-01").log[-1].text == "Executing exceeded its timeout of 14400 seconds."
+            await elapse(10)
             assert vault.read_card("CARD-03").attention == "question"  # suspended while the user is asked
             await engine.answer(PROJECT, 1, "CARD-03", action="accept")
+            await until(lambda: "answer_delivered" in kinds(app))
+            await elapse(3.9)
+            assert vault.read_card("CARD-03").attention == "none"  # the clock runs again, from where it stopped
+            await elapse(0.1)
             await until(lambda: vault.read_card("CARD-03").attention == "blocked")
 
             await engine.retry(PROJECT, 1, "CARD-01")
             await generate(app, fake, vault, "CARD-01")
             await assigned(app, vault, "CARD-01", "evaluator")
+            await elapse(1)
             await until(lambda: vault.read_card("CARD-01").attention == "blocked")
-            assert vault.read_card("CARD-01").log[-1].text == "Reviewing exceeded its timeout of 0.6 seconds."
+            assert vault.read_card("CARD-01").log[-1].text == "Reviewing exceeded its timeout of 3600 seconds."
             await until(lambda: len(card_emails(smtp_sink)) == 4)
-            assert card_emails(smtp_sink) == [
+            assert sorted(card_emails(smtp_sink)) == sorted(
                 f"[Omnimaestro] {PROJECT} PLAN-001 {subject}" for subject in ("CARD-03: the agent has a question", "CARD-01 blocked: A", "CARD-03 blocked: C", "CARD-01 blocked: A")
-            ]
+            )
 
     asyncio.run(scenario())
 

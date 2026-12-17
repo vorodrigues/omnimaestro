@@ -18,6 +18,7 @@ omnimaestro = "omnimaestro.cli:main"
 dev = [
     "mcp>=2.3.0",
     "pytest>=8",
+    "pytest-xdist>=3.9.0",
 ]
 
 [build-system]
@@ -30,4 +31,5 @@ artifacts = ["omnimaestro/static/"]
 
 [tool.pytest.ini_options]
 markers = ["edge: race, crash, failure-injection and hardening tests; excluded by default, run with `-m edge`"]
-addopts = "-m 'not edge'"
+# Tests are isolated (tmp dirs, free ports): they run in parallel; `-n 0` runs them in this process.
+addopts = "-m 'not edge' -n auto"

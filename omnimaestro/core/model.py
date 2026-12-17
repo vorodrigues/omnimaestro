@@ -102,13 +102,16 @@ class PreparePlan(Effect):
 @dataclass(eq=False)
 class StartSession(Effect):
     """Create the agent session of a target (it holds an agent slot), labelled with its key; a card's worktree is
-    created first."""
+    created first. A session of the same agent already labelled with the key and not in `known` (created right before a
+    crash or a lost create response, never recorded) is adopted instead; other such orphans are archived."""
 
     key: Key
     gen: int
     agent: str
     workspace: Path
     title: str
+    known: frozenset[str] = frozenset()  # the target's recorded sessions
+    since: float | None = None  # epoch seconds of the Plan creation: no older session can be the target's
 
     @property
     def id(self) -> str:
