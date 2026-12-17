@@ -367,6 +367,10 @@ class Card:
     gen: int = 0
     owed: list[OwedEffect] = field(default_factory=list)
     held_answers: list[HeldAnswer] = field(default_factory=list)
+    # The engine's latest message delivered to the card's current session (an Outgoing: session_id, text, stable_id,
+    # after), whose turn end the engine watches; and the alerts recorded for the user (e.g. an orphaned session).
+    last_message: dict | None = None
+    alerts: list[str] = field(default_factory=list)
 
     @property
     def current_evaluator(self) -> str | None:
@@ -377,7 +381,7 @@ class Card:
 
 ENGINE_FIELDS = (
     "review_start", "pending_message", "pending_effect", "queued_questions", "awaiting_slot", "pending_interrupt", "pending_email",
-    "briefed_sessions", "reprompts",
+    "briefed_sessions", "reprompts", "last_message", "alerts",
 )  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
 HIDDEN_FROM_AGENTS = frozenset(ENGINE_FIELDS + DOCUMENT_OPTIONAL + CONTROL)  # engine control fields of every vault file
@@ -424,10 +428,10 @@ def _render_card(card: Card) -> str:
     return _dump(meta | _control_meta(card), "\n".join(lines).rstrip("\n") + "\n")
 
 
-def agent_view(path: Path) -> str:
-    """A vault file (card, SPEC.md or PLAN.md) as the agents see it: without the engine control fields, nor (SPEC.md,
-    PLAN.md) the document's `attention` and pending question, which are the user's."""
-    meta, body = _load(path)
+def agent_view(path: Path, text: str | None = None) -> str:
+    """A vault file (card, SPEC.md or PLAN.md; `text` instead of its content) as the agents see it: without the engine
+    control fields, nor (SPEC.md, PLAN.md) the document's `attention` and pending question, which are the user's."""
+    meta, body = _load(path, text)
     hidden = HIDDEN_FROM_AGENTS | (DOCUMENT_USER_FIELDS if path.name in ("SPEC.md", "PLAN.md") else frozenset())
     return _dump({name: value for name, value in meta.items() if name not in hidden}, body)
 
@@ -498,6 +502,8 @@ def _read_card(path: Path, text: str | None = None) -> Card:
         pending_email=meta.get("pending_email"),
         briefed_sessions=meta.get("briefed_sessions") or [],
         reprompts=int(meta.get("reprompts") or 0),
+        last_message=meta.get("last_message"),
+        alerts=meta.get("alerts") or [],
         **_control(path, meta),
     )
     _validate_card(path, card)
@@ -755,12 +761,15 @@ class PlanVault:
             self._sync()
             return cards
 
-    def update_card(self, card_id: str, mutate: Callable[[Card], None]) -> Card:
-        """Read the card, apply `mutate` to it and write it back; rejected once the card is in Done."""
+    def update_card(self, card_id: str, mutate: Callable[[Card], None], *, bookkeeping: bool = False) -> Card:
+        """Read the card, apply `mutate` to it and write it back; rejected once the card is in Done.
+
+        `bookkeeping` changes only the engine control fields (hidden from agents), also in Done, and keeps `updated_at`.
+        """
         with _LOCK:
             path = self.card_path(card_id)
             current = _read_card(path)
-            if current.column == "done":
+            if current.column == "done" and not bookkeeping:
                 raise FrozenFileError(f"{self.id}/{card_id}: the card is in Done and frozen")
             card = _read_card(path)
             mutate(card)
@@ -768,7 +777,12 @@ class PlanVault:
                 raise VaultError(f"{self.id}/{card_id}: the card id and title cannot change")
             _validate_card(path, card)
             _check_gen(path, current.gen, card.gen)
-            card.updated_at = now()
+            if bookkeeping:
+                changed = {name for name in asdict(card) if getattr(card, name) != getattr(current, name)}
+                if changed - HIDDEN_FROM_AGENTS:
+                    raise VaultError(f"{self.id}/{card_id}: a bookkeeping write cannot change {', '.join(sorted(changed - HIDDEN_FROM_AGENTS))}")
+            else:
+                card.updated_at = now()
             _atomic_write(path, _render_card(card))
             self._sync()
             return card

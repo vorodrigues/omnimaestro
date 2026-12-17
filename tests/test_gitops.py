@@ -251,6 +251,7 @@ def test_each_transition_adds_exactly_one_commit_with_only_the_plan_vault(projec
     assert pgit.commit_vault(plan, "card_done", "CARD-01") is None  # nothing changed: no empty commit
 
 
+@pytest.mark.edge
 def test_card_writes_during_vault_commits_never_break_the_commit(pgit, plan):
     """Atomic card writes (temp file + replace in the cards dir) run concurrently with `git add` of the Plan vault."""
     approve(plan, pgit)

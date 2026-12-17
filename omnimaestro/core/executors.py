@@ -12,10 +12,13 @@ import logging
 
 from omnimaestro.agents import OmnigentSetup
 from omnimaestro.core.model import (
-    Archive, Chat, Commit, DeliverAnswer, Effect, Observation, Observe, PrepareMessage, PreparePlan, RejectPlan, SendEmail, SendMessage, StartSession,
+    Archive, Chat, Commit, DeliverAnswer, Effect, Interrupt, Merge, Observation, Observe, PrepareMessage, PreparePlan, Publish, RejectPlan, SendEmail,
+    SendMessage, StartSession,
 )
 from omnimaestro.notifications import Notifier
-from omnimaestro.omnigent_client import Delivery, OmnigentAPIError, OmnigentClient, session_key
+from omnimaestro.omnigent_client import (
+    Delivery, OmnigentAPIError, OmnigentClient, Outgoing, _normalized, _user_text, last_assistant_text, session_key,
+)
 from omnimaestro.registry import Registry
 from omnimaestro.vault import allocate_plan_number
 
@@ -46,6 +49,8 @@ class Executors:
 
     async def _StartSession(self, effect: StartSession) -> str:
         project, number, label = effect.key
+        if label.startswith("CARD-"):
+            await asyncio.to_thread(self.registry.gits[project].create_card_worktree, number, label)
         if project not in self.setup.project_ids:
             self.setup.project_ids[project] = await self.client.ensure_project(project)
         session = await self.client.create_session(
@@ -92,7 +97,61 @@ class Executors:
                 log.warning("Session %s: relaunching its offline runner failed: %s", effect.session_id, error)
         elicitations = [e for e in snapshot.get("pending_elicitations") or [] if isinstance(e, dict) and e.get("elicitation_id")]
         turn = await self.client.turn_end(effect.last) if effect.last is not None and not elicitations else None
-        return Observation(gone=False, elicitations=elicitations, turn=turn)
+        observation = Observation(gone=False, elicitations=elicitations, turn=turn)
+        if turn is not None and effect.texts:
+            observation.texts, observation.chatted = await self._answer_to(effect.last)
+        return observation
+
+    async def _answer_to(self, out: Outgoing) -> tuple[list[str], bool]:
+        """The agent texts after the engine message `out` (paged items, never the snapshot window), and whether a user
+        message (a chat) came after it."""
+        items = await self.client.list_all_items(out.session_id, after=out.after)
+
+        def ours(item: dict) -> bool:
+            text = _user_text(item)
+            return item.get("id") == out.stable_id or (text is not None and _normalized(text) == _normalized(out.text))
+
+        start = max((n for n, item in enumerate(items) if ours(item)), default=-1)
+        rest = items[start + 1 :]
+        texts = [text for item in rest if (text := last_assistant_text([item])) is not None]
+        return texts, any(_user_text(item) is not None for item in rest)
+
+    async def _Interrupt(self, effect: Interrupt) -> bool:
+        """Interrupt, then whether the snapshot shows the session stopped (a deleted session runs nothing)."""
+        try:
+            await self.client.interrupt(effect.session_id)
+        except OmnigentAPIError as error:
+            if error.status == 404:
+                return True
+            raise
+        return await self.client.interrupt_settled(effect.session_id)
+
+    async def _Merge(self, effect: Merge):
+        """The MergeResult; once merged, the vault (with the verdict) is committed as `card_merged`."""
+        project, number, card = effect.key
+        git = self.registry.gits[project]
+
+        def merge():
+            result = git.merge_card(number, card)
+            if result.merged:
+                git.commit_vault(effect.vault, "card_merged", card)
+            return result
+
+        return await asyncio.to_thread(merge)
+
+    async def _Publish(self, effect: Publish) -> str | None:
+        """The new PR URL; None when `PR.md` already records the PR (the later commits, if any, were pushed)."""
+        project, number, _ = effect.key
+        git = self.registry.gits[project]
+
+        def publish():
+            if effect.vault.pull_request():
+                if git.plan_unpushed(number):
+                    git.push_plan(number)
+                return None
+            return git.publish_plan(number, effect.title, effect.body)
+
+        return await asyncio.to_thread(publish)
 
     async def _DeliverAnswer(self, effect: DeliverAnswer) -> str:
         """`delivered`, `pending` (answered, still in the snapshot: check again) or `expired` (Omnigent no longer has it)."""

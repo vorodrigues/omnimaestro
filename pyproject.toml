@@ -26,3 +26,7 @@ build-backend = "hatchling.build"
 [tool.hatch.build]
 # The built UI is gitignored but must ship with the package.
 artifacts = ["omnimaestro/static/"]
+
+[tool.pytest.ini_options]
+markers = ["edge: race, crash, failure-injection and hardening tests; excluded by default, run with `-m edge`"]
+addopts = "-m 'not edge'"

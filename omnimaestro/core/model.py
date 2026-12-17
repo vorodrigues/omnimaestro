@@ -101,7 +101,8 @@ class PreparePlan(Effect):
 
 @dataclass(eq=False)
 class StartSession(Effect):
-    """Create the agent session of a target (it holds an agent slot), labelled with its key."""
+    """Create the agent session of a target (it holds an agent slot), labelled with its key; a card's worktree is
+    created first."""
 
     key: Key
     gen: int
@@ -174,6 +175,7 @@ class Observe(Effect):
     gen: int
     session_id: str
     last: Outgoing | None
+    texts: bool = False  # a card: once the turn is over, also read the agent texts that answer `last`
 
     @property
     def id(self) -> str:
@@ -185,6 +187,49 @@ class Observation:
     gone: bool
     elicitations: list[dict] = field(default_factory=list)
     turn: Any = None  # omnigent_client.TurnEnd | None
+    texts: list[str] = field(default_factory=list)  # the agent's texts after `last`, oldest first
+    chatted: bool = False  # a user message (a chat) follows `last`
+
+
+@dataclass(eq=False)
+class Interrupt(Effect):
+    """Stop the turn of a blocked card's session; the result says whether the snapshot shows it stopped."""
+
+    key: Key
+    effect_id: str
+    session_id: str
+
+    @property
+    def id(self) -> str:
+        return self.effect_id
+
+
+@dataclass(eq=False)
+class Merge(Effect):
+    """Merge an approved card into the Plan branch and commit the vault (`card_merged`); a conflict is a result."""
+
+    key: Key
+    gen: int
+    vault: PlanVault
+
+    @property
+    def id(self) -> str:
+        return f"merge:{'/'.join(map(str, self.key))}"
+
+
+@dataclass(eq=False)
+class Publish(Effect):
+    """Push the Plan branch and open its PR, unless `PR.md` records one: then only push the commits made since."""
+
+    key: Key  # the card whose file owes the publish
+    effect_id: str
+    vault: PlanVault
+    title: str
+    body: str
+
+    @property
+    def id(self) -> str:
+        return f"publish:{self.key[0]}/{self.key[1]}"
 
 
 @dataclass(eq=False)

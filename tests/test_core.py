@@ -76,7 +76,7 @@ async def running(root: Path, fake: FakeOmnigent, *extra: str, **config):
     """The app with the reconciliation engine on this loop; fast tick and backoff unless `config` says otherwise."""
     projects = discover_projects(root)
     app = create_app(parse_config(["--root", str(root), "--omnigent-url", fake.url, *extra]), projects)
-    defaults = {"engine": "reconcile", "tick_interval": 0.1, "session_start_base_delay": 0.01, "session_start_max_delay": 0.05}
+    defaults = {"tick_interval": 0.1, "session_start_base_delay": 0.01, "session_start_max_delay": 0.05}
     app.state.config = replace(app.state.config, **(defaults | config))
     app.state.prs = FakePullRequests()
     for git in app.state.registry.gits.values():
@@ -185,7 +185,8 @@ def test_create_plan_spec_submit_approve_plan_submit_approve(project, fake, smtp
             await engine.approve(PROJECT, 1, "PLAN")
             await settled(vault, "SPEC")
             await settled(vault, "PLAN")
-            assert kinds(app) == [
+            # Card events aside: from Phase 9 the Backlog is dispatched at once (CARD-01 has no dependency).
+            assert [e.kind for e in app.state.published if e.card in (None, "SPEC", "PLAN")] == [
                 "plan_created", "session_started", "spec_submitted", "spec_approved", "session_started", "plan_submitted", "plan_approved",
             ]
             return vault
@@ -193,7 +194,7 @@ def test_create_plan_spec_submit_approve_plan_submit_approve(project, fake, smtp
     vault = asyncio.run(scenario())
 
     assert (vault.read_spec().status, vault.read_plan().status) == ("approved", "approved")
-    assert [(c.id, c.column) for c in vault.list_cards()] == [("CARD-01", "backlog"), ("CARD-02", "backlog"), ("CARD-03", "backlog")]
+    assert [(c.id, c.column) for c in vault.list_cards()] == [("CARD-01", "executing"), ("CARD-02", "backlog"), ("CARD-03", "backlog")]
     assert out(project, "log", "--format=%s", "main..omnimaestro/plan-001").splitlines() == ["PLAN-001: PLAN approved", "PLAN-001: SPEC approved"]
     assert [m["Subject"] for m in smtp_sink.messages] == [
         f"[Omnimaestro] {PROJECT} PLAN-001 SPEC submitted for review",
@@ -330,9 +331,11 @@ def test_reject_leaves_no_file_worktree_or_branch_and_archives_every_session_eve
     assert not app.state.registry.gits[PROJECT].plan_worktree(1).exists()
     assert app.state.registry.index.plans() == [] and app.state.registry.index.cards() == []
     rejected = [e for e in app.state.published if e.kind == "plan_rejected" and e.plan == 1]
-    assert rejected[0].data == {"sessions": sessions[:2]}
+    assert rejected[0].data["sessions"][:2] == sessions[:2]  # then the CARD-01 generator, once dispatched (Phase 9)
+    assert all(fake.sessions[s]["archived"] is True for s in rejected[0].data["sessions"])
 
 
+@pytest.mark.edge
 def test_an_interrupted_reject_is_finished_at_startup(project, fake):
     async def first_run():
         async with running(project.parent, fake) as app:
@@ -505,6 +508,7 @@ class Switch:
         self.channel.send(notification)
 
 
+@pytest.mark.edge
 def test_an_smtp_outage_never_holds_the_commits_nor_the_cards_and_the_email_goes_out_once_it_is_back(project, fake, smtp_sink):
     async def scenario():
         async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
@@ -513,7 +517,7 @@ def test_an_smtp_outage_never_holds_the_commits_nor_the_cards_and_the_email_goes
             vault, *_ = await to_plan_review(app)
             await app.state.engine.approve(PROJECT, 1, "PLAN")
             await until(lambda: out(project, "rev-list", "--count", "main..omnimaestro/plan-001") == "2")
-            assert [c.column for c in vault.list_cards()] == ["backlog"] * 3
+            assert [c.column for c in vault.list_cards()] == ["executing", "backlog", "backlog"]  # CARD-01 dispatched (Phase 9)
             await until(lambda: switch.attempts >= 4)
             assert smtp_sink.messages == [] and [e.data["kind"] for e in vault.read_spec().owed + vault.read_plan().owed if e.type == "email"] == ["spec_submitted", "plan_submitted"]
             switch.down = False
@@ -536,6 +540,7 @@ def projection(vault) -> tuple:
             [a.elicitation_id for a in spec.held_answers], sorted((e.type, e.data.get("kind")) for e in spec.owed))
 
 
+@pytest.mark.edge
 def test_concurrent_inputs_for_one_document_are_applied_one_at_a_time_as_in_series(project, fake, smtp_sink):
     from omnimaestro.core.model import Command, Done, Observation, Observe, SendEmail, ToolCall
 
@@ -610,6 +615,7 @@ def test_concurrent_inputs_for_one_document_are_applied_one_at_a_time_as_in_seri
     assert "spec_submitted" in [e.data.get("kind") for e in spec.owed]  # the revised SPEC's own email, the first one settled
 
 
+@pytest.mark.edge
 def test_an_effect_result_for_an_older_gen_is_discarded_without_touching_the_files(project, fake):
     from omnimaestro.core.model import Done, Observation, Observe, StartSession
 
@@ -643,6 +649,7 @@ class SlowChannel:
         time.sleep(4)
 
 
+@pytest.mark.edge
 def test_a_blocked_effect_never_delays_an_mcp_call_nor_a_user_action_of_another_plan(project, fake, smtp_sink):
     from omnimaestro.core.model import SendEmail, SendMessage
 
@@ -734,6 +741,7 @@ def test_every_new_document_session_waits_for_a_free_agent_slot_oldest_plan_firs
     asyncio.run(scenario())
 
 
+@pytest.mark.edge
 def test_a_restart_starts_a_missing_specifier_and_delivers_an_owed_first_message_once(project, fake):
     from omnimaestro.omnigent import OmnigentError
 
@@ -767,6 +775,7 @@ def test_a_restart_starts_a_missing_specifier_and_delivers_an_owed_first_message
     assert [s["id"] for s in fake.sessions.values() if s["labels"] == {LABEL_KEY: f"{PROJECT}/PLAN-001/SPEC"}] == [session]
 
 
+@pytest.mark.edge
 def test_a_lost_document_session_is_replaced_and_briefed_again(project, fake):
     async def scenario():
         async with running(project.parent, fake) as app:
@@ -825,6 +834,7 @@ def test_tool_approvals_use_the_same_flow_and_a_question_answered_elsewhere_is_c
     asyncio.run(scenario())
 
 
+@pytest.mark.edge
 def test_a_restart_reads_the_live_sessions_again_without_asking_twice(project, fake, smtp_sink):
     async def first_run():
         async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
@@ -854,6 +864,7 @@ exec "{git}" "$@"
 """
 
 
+@pytest.mark.edge
 def test_slow_git_work_never_blocks_the_authority_behind_an_owed_commit(project, fake, tmp_path, monkeypatch):
     import os
     import shutil

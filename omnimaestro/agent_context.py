@@ -12,6 +12,7 @@ from omnimaestro.gitops import card_branch, plan_branch
 from omnimaestro.plan_parser import parse_plan
 from omnimaestro.projects import Project
 from omnimaestro.vault import MAX_ITERATIONS, VAULT_DIR, Card, Criterion, PlanVault, agent_view
+from omnimaestro.vault import _render_card as render_card
 
 
 def _file(label: str, text: str) -> str:
@@ -97,10 +98,13 @@ def planner_message(project: Project, plan: PlanVault, workspace: Path) -> str:
     return _message("PLANNER", identifiers, project, sections, start)
 
 
-def generator_message(project: Project, plan: PlanVault, card_id: str, workspace: Path) -> str:
-    card = plan.read_card(card_id)
+def generator_message(project: Project, plan: PlanVault, card_id: str, workspace: Path, card: Card | None = None) -> str:
+    """`card`: the card as it is being written (with its session), instead of the file."""
+    path = plan.card_path(card_id)
+    view = agent_view(path) if card is None else agent_view(path, render_card(card))
+    card = card or plan.read_card(card_id)
     identifiers, sections = _card_context(project, plan, card, workspace)
-    sections.append(("Card", _file(plan.card_path(card_id).name, agent_view(plan.card_path(card_id)))))
+    sections.append(("Card", _file(path.name, view)))
     start = f"Execute {card.id}: mark each task with card_check_task as you complete it, commit, call card_submit and end with the final JSON."
     return _message("GENERATOR", identifiers, project, sections, start)
 

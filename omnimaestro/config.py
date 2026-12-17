@@ -34,5 +34,3 @@ class Config:
     tick_interval: float = 30.0
     # An owed email that keeps failing is retried with the backoff above for this long, then dropped (logged).
     email_retry_window: float = 24 * 3600.0
-    # "reconcile": the single-authority engine (omnimaestro.core); "legacy": the event-driven engine, until Phase 10 removes it.
-    engine: str = "reconcile"
