@@ -814,10 +814,13 @@ def test_the_tick_redispatches_a_card_whose_session_was_deleted_at_runtime_once(
         async with running(project.parent, fake) as app:
             vault = await to_backlog(app, fake)
             generator = await assigned(app, vault, "CARD-01")
+            fake.sessions[generator]["pending_elicitations"].append(QUESTION)
+            await until(lambda: vault.read_card("CARD-01").attention == "question")
             del fake.sessions[generator]
             new = await assigned(app, vault, "CARD-01", n=2)
             await asyncio.sleep(0.4)
             assert new != generator and started(app, "CARD-01", "generator") == [generator, new]
+            assert (vault.read_card("CARD-01").attention, vault.read_card("CARD-01").question) == ("none", None)  # its question went with it
             worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
             assert list(map(unstamped, messages(fake, new))) == [unstamped(generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree))]
 
