@@ -42,6 +42,9 @@ def _run(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     return result
 
 
+NO_HOOKS = ["-c", "core.hooksPath=/dev/null"]  # engine-internal commits/merges skip the Project hooks (user-approved)
+
+
 def identity_args(repo: Path) -> list[str]:
     """The repo's configured identity, or the fixed Omnimaestro one for whatever is not configured."""
     args = []
@@ -190,7 +193,7 @@ class ProjectGit:
             if _run(worktree, "diff", "--cached", "--quiet", "--", relative, check=False).returncode == 0:
                 return None
             message = f"{plan.id}: {TRANSITIONS[transition].format(card=card_id)}"
-            _run(worktree, *identity_args(worktree), "commit", "--quiet", "-m", message, "--", relative)
+            _run(worktree, *NO_HOOKS, *identity_args(worktree), "commit", "--quiet", "-m", message, "--", relative)
             return _run(worktree, "rev-parse", "HEAD").stdout.strip()
 
     def merge_card(self, number: int, card_id: str) -> MergeResult:
@@ -212,7 +215,7 @@ class ProjectGit:
             message = f"PLAN-{number:03d}: merge {card_id}"
             # Vault changes left staged (e.g. a crash mid-commit) would make the merge refuse to run; they stay in the worktree.
             _run(worktree, "reset", "--quiet", "--", VAULT_DIR, check=False)
-            merge = _run(worktree, *identity_args(worktree), "merge", "--no-ff", "--no-edit", "-m", message, card, check=False)
+            merge = _run(worktree, *NO_HOOKS, *identity_args(worktree), "merge", "--no-ff", "--no-edit", "-m", message, card, check=False)
             if merge.returncode:
                 _run(worktree, "merge", "--abort", check=False)
                 raise GitError(f"merging {card} into {plan} failed: {(merge.stderr or merge.stdout).strip()}")

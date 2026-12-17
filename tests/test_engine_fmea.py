@@ -170,21 +170,53 @@ def test_a_user_chat_during_the_turn_does_not_hide_the_final_json(project, fake)
 
 
 def test_a_failing_approval_commit_is_owed_and_planning_starts_anyway(project, fake):
-    hook = project / ".git" / "hooks" / "pre-commit"
-
     async def scenario():
         async with running(project.parent, fake, tick_interval=0.1, session_start_attempts=2) as app:
             engine = app.state.engine
             vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
             await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
-            hook.write_text("#!/bin/sh\necho 'trailing-whitespace....Failed' >&2\nexit 1\n")
-            os.chmod(hook, 0o755)
-            await engine.approve(PROJECT, 1, "SPEC")  # the Project's hook rejects the commit
+            flag = failing_commits(app, "spec_approved")  # e.g. a stale index.lock
+            await engine.approve(PROJECT, 1, "SPEC")
             assert "planning_started" in kinds(app) and vault.read_plan().session_id
             assert vault.read_spec().status == "approved" and "PLAN-001: SPEC approved" not in commits(project)  # the commit is owed
-            hook.unlink()
+            flag.clear()
             await until(lambda: "PLAN-001: SPEC approved" in commits(project))  # the tick delivers the owed commit
             await until(lambda: vault.read_spec().pending_effect is None)
+
+    asyncio.run(scenario())
+
+
+def test_the_project_s_failing_hooks_never_stop_the_engine_s_commits_and_merges(project, fake):
+    hooks = project / ".git" / "hooks"
+    parked = project / ".git" / "hooks-parked"
+
+    def install():
+        hooks.mkdir(exist_ok=True)
+        for name in ("pre-commit", "pre-merge-commit"):
+            (hooks / name).write_text(f"#!/bin/sh\necho '{name}....Failed' >&2\nexit 1\n")
+            os.chmod(hooks / name, 0o755)
+
+    async def scenario():
+        async with running(project.parent, fake, session_start_attempts=2) as app:
+            engine = app.state.engine
+            install()
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await engine.approve(PROJECT, 1, "SPEC")
+            assert "PLAN-001: SPEC approved" in commits(project) and vault.read_spec().pending_effect is None
+            await mcp(app, vault.read_plan().session_id, "plan_submit", DAG_PLAN)
+            await engine.approve(PROJECT, 1, "PLAN")
+            assert "PLAN-001: PLAN approved" in commits(project) and vault.read_plan().pending_effect is None
+            await assigned(app, "CARD-01")
+            hooks.rename(parked)  # the agent's own commit (it still runs the Project's hooks; here they pass)
+            commit_in(app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01"), "a.txt", "A\n", "A")
+            parked.rename(hooks)
+            await finish(app, fake, vault, "CARD-01")  # the merge commit and the vault commits, with the hooks failing
+            await until(lambda: "PLAN-001: CARD-01 done" in commits(project))
+            card = vault.read_card("CARD-01")
+            assert (card.column, card.attention, card.pending_effect) == ("done", "none", None)
+            assert {"PLAN-001: merge CARD-01", "PLAN-001: CARD-01 merged"} <= set(commits(project))
+            assert (app.state.registry.gits[PROJECT].plan_worktree(1) / "a.txt").read_text() == "A\n"
 
     asyncio.run(scenario())
 
