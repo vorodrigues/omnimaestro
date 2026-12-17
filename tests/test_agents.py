@@ -88,6 +88,14 @@ def test_specifier_converses_before_submitting_without_frontmatter():
     assert "without YAML frontmatter" in text
 
 
+@pytest.mark.parametrize("name, document", [(SPECIFIER, "SPEC"), (PLANNER, "PLAN")])
+def test_document_agents_never_touch_the_plans_folder(name, document):
+    text = prompt(name)
+    assert "Never read or modify files under `.omnimaestro/plans/`" in text
+    assert f"Change the {document} only through the MCP tools" in text
+    assert "path of the Plan's" not in text  # their messages carry no vault paths
+
+
 def test_planner_skeleton_is_a_valid_plan():
     skeleton = re.search(r"```markdown\n(.*?)\n```\n", prompt(PLANNER), re.S).group(1)
     plan = parse_plan(skeleton)

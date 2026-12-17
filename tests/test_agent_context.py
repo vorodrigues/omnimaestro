@@ -8,7 +8,7 @@ from plan_samples import VALID_PLAN
 from omnimaestro.agent_context import evaluator_message, generator_message, planner_message, specifier_message
 from omnimaestro.plan_parser import parse_plan
 from omnimaestro.projects import Project
-from omnimaestro.vault import LogEntry, PlanVault, init_project_vault
+from omnimaestro.vault import HeldAnswer, LogEntry, OwedEffect, PlanVault, init_project_vault
 
 SPEC_BODY = "# SPEC — Board\n\n## Objetivo\n\nUm board kanban.\n"
 GENERATOR_SESSION = "gen-session-7f3a"
@@ -92,13 +92,30 @@ def test_specifier_and_planner_messages(project, tmp_path):
     plan = PlanVault.at(project.path, 2, "export", project.name)
     plan.create()
     specifier = specifier_message(project, plan, tmp_path, "Export", "Exportar o board em CSV.")
-    for text in ["# Omnimaestro SPECIFIER assignment", "- Plan: PLAN-002", f"- SPEC file (written only through spec_submit): {plan.spec_path}", "## Plan title\n\nExport", "## Initial description\n\nExportar o board em CSV.", "Keep it simple.", "The API answers 200."]:
+    for text in ["# Omnimaestro SPECIFIER assignment", "- Plan: PLAN-002", "## Plan title\n\nExport", "## Initial description\n\nExportar o board em CSV.", "Keep it simple.", "The API answers 200."]:
         assert text in specifier, text
 
     plan.write_spec(body=SPEC_BODY, status="approved")
     planner = planner_message(project, plan, tmp_path)
-    for text in ["# Omnimaestro PLANNER assignment", f"- PLAN file (written only through plan_submit): {plan.plan_path}", SPEC_BODY.strip(), "Keep it simple."]:
+    for text in ["# Omnimaestro PLANNER assignment", SPEC_BODY.strip(), "Keep it simple."]:
         assert text in planner, text
+
+
+def test_specifier_and_planner_messages_carry_no_vault_path_nor_control_field(project, tmp_path):
+    plan = PlanVault.at(project.path, 3, "control", project.name)
+    plan.create(session_id="spec-session", title="Control")
+    specifier = specifier_message(project, plan, tmp_path, "Control", "Something.")
+    plan.write_spec(
+        body=SPEC_BODY, gen=3, attention="question", question={"session_id": "spec-session", "elicitation_id": "elicit_secret", "params": {}},
+        owed=[OwedEffect("message", "0123456789abcdef0123456789abcdef", 3, {"session_id": "spec-session", "text": "OWED TEXT"})],
+        held_answers=[HeldAnswer("spec-session", "elicit_held", "Held question?", {"Held question?": "HELD ANSWER"})],
+    )
+    plan.write_spec(status="approved")
+    planner = planner_message(project, plan, tmp_path)
+    assert SPEC_BODY.strip() in planner
+    for message in (specifier, planner):
+        for leaked in (str(plan.path), ".omnimaestro/plans", "owed", "held_answers", "gen:", "attention", "OWED TEXT", "HELD ANSWER", "elicit_secret", "elicit_held"):
+            assert leaked not in message, leaked
 
 
 def test_messages_are_deterministic(project, plan, tmp_path):

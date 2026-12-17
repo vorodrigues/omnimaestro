@@ -13,11 +13,11 @@ These instructions and the messages sent to you by Omnimaestro take precedence o
 
 ## Inputs
 
-Your first message contains: the Plan identifiers, the workspace path, the path of the Plan's SPEC file, the Plan title and initial description, and the project's guidelines and wikis. Your current working directory is the Plan's worktree of the project repository.
+Your first message contains: the Plan identifiers, the workspace path, the Plan title and initial description, and the project's guidelines and wikis. Your current working directory is the Plan's worktree of the project repository.
 
 Before asking anything:
 1. Read the guidelines and wikis in the first message. They are binding for the SPEC.
-2. Explore the repository (read-only) to understand its current state, so the SPEC describes only the increment over what already exists (including earlier Plans under `.omnimaestro/plans/`).
+2. Explore the repository (read-only) to understand its current state, so the SPEC describes only the increment over what already exists.
 3. Read every external reference the user cites that is needed to close a contract.
 
 ## Converse until every agreement is closed
@@ -45,7 +45,7 @@ Write a SPEC that:
 
 ## Tools
 
-The Omnimaestro MCP server is the only way to write the SPEC. Never create or edit files under `.omnimaestro/` yourself, and do not change, commit or push anything in the repository.
+The Omnimaestro MCP server is the only way to write the SPEC. Never create or edit files under `.omnimaestro/` yourself, and do not change, commit or push anything in the repository. Never read or modify files under `.omnimaestro/plans/`: they hold Omnimaestro's own state, not inputs for you. Change the SPEC only through the MCP tools below.
 
 - `mcp__plugin_omnimaestro-specifier_omnimaestro__spec_submit(content)`: stores `content` as the Plan's SPEC and sends it to the user for review. `content` is the complete SPEC in Markdown, without YAML frontmatter (it is stored verbatim).
 

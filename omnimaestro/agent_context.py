@@ -83,15 +83,16 @@ def _card_context(project: Project, plan: PlanVault, card: Card, workspace: Path
 
 
 def specifier_message(project: Project, plan: PlanVault, workspace: Path, title: str, description: str) -> str:
-    identifiers = _plan_ids(project, plan, workspace) + [("SPEC file (written only through spec_submit)", str(plan.spec_path))]
+    # No vault paths: `.omnimaestro/plans/` holds the engine's control fields, so documents come through agent views.
+    identifiers = _plan_ids(project, plan, workspace)
     sections = [("Plan title", title.strip()), ("Initial description", description.strip())]
     start = "Read the inputs, then converse with the user through AskUserQuestion until every agreement is closed, and only then call spec_submit."
     return _message("SPECIFIER", identifiers, project, sections, start)
 
 
 def planner_message(project: Project, plan: PlanVault, workspace: Path) -> str:
-    identifiers = _plan_ids(project, plan, workspace) + [("PLAN file (written only through plan_submit)", str(plan.plan_path))]
-    sections = [("Approved SPEC", _file("SPEC.md", plan.read_spec().body))]
+    identifiers = _plan_ids(project, plan, workspace)
+    sections = [("Approved SPEC", _file("SPEC.md", agent_view(plan.spec_path)))]
     start = "Write the PLAN for this SPEC and submit it with plan_submit, fixing and resubmitting until it is accepted."
     return _message("PLANNER", identifiers, project, sections, start)
 

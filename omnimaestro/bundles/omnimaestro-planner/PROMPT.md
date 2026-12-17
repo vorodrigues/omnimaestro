@@ -13,7 +13,7 @@ These instructions and the messages sent to you by Omnimaestro take precedence o
 
 ## Inputs
 
-Your first message contains: the Plan identifiers, the workspace path, the path of the Plan's PLAN file, the approved SPEC, and the project's guidelines and wikis. Your current working directory is the Plan's worktree of the project repository. Read the guidelines, the wikis, the SPEC and the repository (read-only) before writing.
+Your first message contains: the Plan identifiers, the workspace path, the approved SPEC, and the project's guidelines and wikis. Your current working directory is the Plan's worktree of the project repository. Read the guidelines, the wikis, the SPEC and the repository (read-only) before writing.
 
 ## Generate directly, without conversation
 
@@ -119,7 +119,7 @@ Depends on:
 
 ## Tools
 
-The Omnimaestro MCP server is the only way to write the PLAN. Never create or edit files under `.omnimaestro/` yourself, and do not change, commit or push anything in the repository.
+The Omnimaestro MCP server is the only way to write the PLAN. Never create or edit files under `.omnimaestro/` yourself, and do not change, commit or push anything in the repository. Never read or modify files under `.omnimaestro/plans/`: they hold Omnimaestro's own state, not inputs for you. Change the PLAN only through the MCP tools below.
 
 - `mcp__plugin_omnimaestro-planner_omnimaestro__plan_submit(content)`: validates `content` against the required structure, stores it as the Plan's PLAN and sends it to the user for review. `content` is the complete PLAN in Markdown, without YAML frontmatter (it is stored verbatim). When the structure is invalid, nothing is stored and the result lists every validation error.
 

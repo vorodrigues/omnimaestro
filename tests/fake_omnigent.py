@@ -12,6 +12,8 @@ Real-Omnigent semantics mirrored (refs relative to the installed `omnigent/` pac
   `data.stable_id` only while the server index still has them (TTL `fake.pending_ttl`, clock `fake.advance`), and come
   back as items with an id of their own; other harnesses persist them under the stable id (see `post_message`);
 - a turn can end `failed` (`fake.fail_turn`, `fake.disconnect_runner`), sticky until the next turn;
+- a server restart (`fake.restart_server`) leaves `running` sessions with a null `active_response_id`, as do non-native
+  harnesses; native mirrors may come back reformatted (`fake.reformat_mirrors`);
 - an interrupt is acknowledged before it has any effect on `status` (`fake.interrupt_settles`, `fake.finish_interrupt`);
 - resolving an unknown or already resolved elicitation is accepted (202); `fake.expire_elicitation` plays the 24 h expiry;
 - item and session listing page with cursors, and an unknown cursor is a 400 `stale_cursor`;
@@ -75,6 +77,13 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
+def reformatted(content: list) -> list:
+    """The same text as a mirror may carry it: other whitespace, one block per paragraph. Omnigent matches mirrors
+    whitespace-collapsed (runtime/pending_inputs.py:1041-1043) over blocks joined by newlines (pending_inputs.py:984-996)."""
+    text = "\n".join(block.get("text", "") for block in content if isinstance(block, dict))
+    return [{"type": "input_text", "text": paragraph.replace(" ", "  ")} for paragraph in text.split("\n")]
+
+
 def page(request, rows: list[dict], *, default_limit: int, default_order: str) -> tuple[int, dict]:
     """Keyset paging of `rows` (oldest first) as the conversation store does
     (stores/conversation_store/sqlalchemy_store.py:2310-2392): `after` is further in the sort order, `before` the other way."""
@@ -128,6 +137,11 @@ class FakeOmnigent:
         self.interrupt_settles = True  # a delivered interrupt makes the session idle right after the ack
         self.runners_come_online = True  # a launched runner registers its tunnel
         self.dropped: set[tuple[str, str]] = set()
+        self.reformat_mirrors = False  # native mirrors come back with other spacing and one block per paragraph
+        self.interrupt_edge_delay = 0.0  # seconds the runner edge after an interrupt takes (requests wait for it)
+        # Requests are served one at a time, effects that follow an answer included: no request ever sees a state
+        # between an answer and its effects (e.g. an interrupt acked but its runner edge not applied yet).
+        self.serving = threading.Lock()
         self.server: ThreadingHTTPServer | None = None
 
     # --- Test helpers -----------------------------------------------------
@@ -213,13 +227,27 @@ class FakeOmnigent:
     def _mirror(self, session_id: str, content: list, item_id: str | None = None) -> str:
         # A native mirror keeps the forwarder's source-derived id, not the client stable id
         # (server/routes/_sessions/orchestration.py:3030-3047, 3117-3121). Its busy edge clears a sticky `failed`.
-        item = {"id": item_id or "item_" + uuid.uuid4().hex, "type": "message", "role": "user", "content": content}
+        # Only native forwarders stamp a turn id: other harnesses run with `active_response_id` null (server/schemas.py:2377-2386).
         session = self.sessions[session_id]
+        native = session.get("harness") == "claude-native"
+        if native and self.reformat_mirrors:
+            content = reformatted(content)
+        item = {"id": item_id or "item_" + uuid.uuid4().hex, "type": "message", "role": "user", "content": content}
         session["items"] = [*session.get("items", []), item]
-        session["status"], session["active_response_id"] = "running", session.get("active_response_id") or "resp_claude_" + uuid.uuid4().hex
+        session["status"] = "running"
+        session["active_response_id"] = (session.get("active_response_id") or "resp_claude_" + uuid.uuid4().hex) if native else None
         session["last_task_error"] = None
         session["updated_at"] = int(time.time())
         return item["id"]
+
+    def restart_server(self) -> None:
+        """The Omnigent server process restarts: its in-memory caches are gone. The status comes back from the
+        persisted `live_status` while the active-response cache is empty (server/routes/_sessions/orchestration.py:1568,
+        13362-13365; server/routes/_sessions/helpers.py:5094-5099), and the pending-input index is lost
+        (an in-process dict, runtime/pending_inputs.py:1-10, 326-330). The runner, a separate process, keeps its buffer."""
+        for session in self.sessions.values():
+            session["active_response_id"] = None
+        self.inputs.clear()
 
     def finish_interrupt(self, session_id: str) -> None:
         """The runner edge after an interrupt: the session goes idle (no Stop hook, so no turn id)."""
@@ -411,7 +439,11 @@ class FakeOmnigent:
             self.buffers.pop(session_id, None)
             for entry in self._index(session_id):
                 entry["interrupted"] = True
-        settle = (lambda: self.finish_interrupt(session_id)) if delivered and self.interrupt_settles and session["status"] != "idle" else None
+        def runner_edge() -> None:
+            time.sleep(self.interrupt_edge_delay)
+            self.finish_interrupt(session_id)
+
+        settle = runner_edge if delivered and self.interrupt_settles and session["status"] != "idle" else None
         return 200, {"queued": False}, settle
 
     def install_agent(self, request: Recorded) -> tuple[int, object]:
@@ -442,6 +474,10 @@ def make_handler(fake: FakeOmnigent):
         protocol_version = "HTTP/1.1"
 
         def _serve(self):
+            with fake.serving:
+                self._serve_one()
+
+        def _serve_one(self):
             url = urlsplit(self.path)
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             request = Recorded(self.command, url.path, parse_qs(url.query), dict(self.headers.items()), body)

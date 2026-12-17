@@ -2,6 +2,7 @@
 a resend, labelled sessions, the turn-end predicate, interrupt confirmation and elicitation answers."""
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -208,8 +209,8 @@ def test_a_message_cancelled_by_an_interrupt_is_renewed_under_a_fresh_stable_id(
     assert call(fake, lambda c: c.interrupt_settled(session_id)) is True
     assert call(fake, lambda c: c.get_session(session_id))["pending_inputs"] == []  # flagged, hidden
     assert call(fake, lambda c: c.delivery(out)) is Delivery.MISSING
-    # Resending under the old stable id is absorbed by the cancelled entry: it never arrives.
-    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.SENT
+    # Resending under the old stable id is absorbed by the cancelled entry: it never arrives, and the client says so.
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.ABSORBED
     fake.consume(session_id)
     assert user_texts(fake, session_id) == ["Build CARD-01."]
 
@@ -460,3 +461,175 @@ def test_a_bound_runner_must_be_cleared_before_a_launch_and_retry_session_relaun
     with pytest.raises(OmnigentAPIError) as error:
         call(fake, lambda c: c.retry_session(session_id))
     assert (error.value.status, error.value.code) == (503, "runner_unavailable")
+
+
+# --- Each product condition on its own -----------------------------------------------------------------
+
+
+def item(kind: str) -> dict:
+    if kind == "assistant":
+        return {"id": "item_" + new_stable_id(), "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Working."}]}
+    return {"id": "item_" + new_stable_id(), "type": "function_call", "name": "Bash", "arguments": "{}", "call_id": "c1"}
+
+
+@pytest.mark.parametrize("kind", ["assistant", "function_call"])
+def test_a_running_turn_with_output_already_persisted_has_not_ended(fake, tmp_path, kind):
+    session_id = new_session(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(out))
+    fake.sessions[session_id]["items"].append(item(kind))  # the forwarder persists items mid-turn
+    snapshot = call(fake, lambda c: c.get_session(session_id, include_items=False))
+    assert snapshot["status"] == "running" and snapshot["active_response_id"] and snapshot["pending_inputs"] == []
+    assert call(fake, lambda c: c.turn_end(out)) is None
+    fake.reply(session_id, "Done.")
+    assert call(fake, lambda c: c.turn_end(out)) == TurnEnd()
+
+
+def test_a_message_still_queued_has_not_ended_its_turn_even_after_a_same_text_item_and_output(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    fake.hold_inputs.add(session_id)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(out))
+    # e.g. the same text typed in the terminal, and its answer: our own send is still queued.
+    fake.sessions[session_id]["items"] += [
+        {"id": "item_typed", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Build CARD-01."}]}, item("assistant"),
+    ]
+    snapshot = call(fake, lambda c: c.get_session(session_id, include_items=False))
+    assert (snapshot["status"], snapshot["active_response_id"], [e["pending_id"] for e in snapshot["pending_inputs"]]) == ("idle", None, [out.pending_id])
+    assert call(fake, lambda c: c.turn_end(out)) is None
+
+
+def test_running_without_an_active_response_after_a_server_restart_is_neither_ended_nor_interrupted(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(out))
+    fake.sessions[session_id]["items"].append(item("assistant"))
+    fake.restart_server()
+    snapshot = call(fake, lambda c: c.get_session(session_id, include_items=False))
+    assert (snapshot["status"], snapshot["active_response_id"]) == ("running", None)
+    assert call(fake, lambda c: c.turn_end(out)) is None
+    assert call(fake, lambda c: c.interrupt_settled(session_id)) is False
+    fake.reply(session_id, "Done.")
+    assert call(fake, lambda c: c.interrupt_settled(session_id)) is True
+    assert call(fake, lambda c: c.turn_end(out)) == TurnEnd()
+
+
+def test_a_non_native_running_turn_has_no_active_response_and_is_neither_ended_nor_interrupted(fake, tmp_path):
+    session_id = new_session(fake, tmp_path, harness="claude-sdk")
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(out))
+    fake.sessions[session_id]["items"].append(item("function_call"))
+    snapshot = call(fake, lambda c: c.get_session(session_id, include_items=False))
+    assert (snapshot["status"], snapshot["active_response_id"]) == ("running", None)
+    assert call(fake, lambda c: c.turn_end(out)) is None
+    assert call(fake, lambda c: c.interrupt_settled(session_id)) is False
+    fake.reply(session_id, "Done.")
+    assert call(fake, lambda c: c.interrupt_settled(session_id)) is True
+    assert call(fake, lambda c: c.turn_end(out)) == TurnEnd()
+
+
+def test_a_mirror_with_other_spacing_and_blocks_is_still_the_message(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    fake.reformat_mirrors = True
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01.\nUse the main catalog."))
+    call(fake, lambda c: c.send_outgoing(out))
+    assert [b["text"] for b in fake.sessions[session_id]["items"][-1]["content"]] == ["Build  CARD-01.", "Use  the  main  catalog."]
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.DELIVERED
+    fake.reply(session_id, "Done.")
+    assert call(fake, lambda c: c.turn_end(out)) == TurnEnd()
+
+
+def test_a_vanished_page_cursor_restarts_the_search_for_the_message(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    filler = lambda k: {"id": f"item_{k:04d}", "type": "function_call", "name": "Bash", "arguments": "{}", "call_id": f"c{k}"}  # noqa: E731
+    fake.sessions[session_id]["items"] = [filler(k) for k in range(10)]
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(out))
+    fake.sessions[session_id]["items"] += [filler(k) for k in range(10, 150)]
+    fake.reply(session_id, "Done.")
+    handle, pages = fake.handle, []
+
+    def deleting_the_cursor_after_the_first_page(request):
+        answer = handle(request)
+        if request.path.endswith("/items") and request.query.get("order") == ["desc"]:
+            pages.append(request.query.get("after"))
+            if len(pages) == 1:
+                fake.sessions[session_id]["items"] = [i for i in fake.sessions[session_id]["items"] if i["id"] != answer[1]["last_id"]]
+        return answer
+
+    fake.handle = deleting_the_cursor_after_the_first_page
+    assert call(fake, lambda c: c.turn_end(out)) == TurnEnd()
+    assert pages[0] is None and pages[1] is not None and pages[2] is None  # restarted from the newest item
+
+
+def test_a_vanished_session_cursor_restarts_the_session_listing(fake, tmp_path):
+    wanted = new_session(fake, tmp_path, key="alpha/PLAN-001/SPEC")
+    for _ in range(130):
+        new_session(fake, tmp_path)
+    handle, pages = fake.handle, []
+
+    def deleting_the_cursor_after_the_first_page(request):
+        answer = handle(request)
+        if request.method == "GET" and request.path == "/v1/sessions":
+            pages.append(request.query.get("after"))
+            if len(pages) == 1:
+                del fake.sessions[answer[1]["last_id"]]
+        return answer
+
+    fake.handle = deleting_the_cursor_after_the_first_page
+    assert [s["id"] for s in call(fake, lambda c: c.find_sessions("alpha/PLAN-001/SPEC"))] == [wanted]
+    assert pages[0] is None and pages[1] is not None and pages[2] is None
+
+
+def busy_edge_between_the_snapshot_and_the_items(fake, session_id):
+    handle = fake.handle
+
+    def starting_a_turn_when_the_items_are_read(request):
+        if request.path.endswith("/items"):
+            fake.sessions[session_id]["status"] = "running"  # the turn starts between the two reads
+        return handle(request)
+
+    fake.handle = starting_a_turn_when_the_items_are_read
+
+
+def test_a_turn_starting_between_the_snapshot_and_the_items_is_not_taken_for_its_end(fake, tmp_path):
+    session_id = new_session(fake, tmp_path, harness="claude-sdk")
+    out = Outgoing(session_id, "Build CARD-01.", new_stable_id(), None)
+    # A non-native send is persisted at once; the idle snapshot predates the turn's busy edge.
+    fake.sessions[session_id]["items"] = [
+        {"id": out.stable_id, "type": "message", "role": "user", "content": [{"type": "input_text", "text": out.text}]}, item("assistant"),
+    ]
+    busy_edge_between_the_snapshot_and_the_items(fake, session_id)
+    assert call(fake, lambda c: c.turn_end(out)) is None
+
+
+def test_a_turn_starting_between_the_snapshot_and_the_items_keeps_a_missing_message_pending(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    busy_edge_between_the_snapshot_and_the_items(fake, session_id)
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.PENDING
+
+
+def test_no_request_sees_an_interrupt_acked_before_its_runner_edge(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    call(fake, lambda c: c.send_message(session_id, "Build CARD-01.", stable_id=new_stable_id()))
+    fake.interrupt_edge_delay = 0.3
+    seen = []
+
+    def read_while_the_edge_runs():
+        time.sleep(0.1)  # the ack is answered by now, the runner edge is still running
+        seen.append(call(fake, lambda c: c.get_session(session_id, include_items=False))["status"])
+
+    reader = threading.Thread(target=read_while_the_edge_runs)
+    reader.start()
+    assert call(fake, lambda c: c.interrupt(session_id)) == {"queued": False}
+    reader.join()
+    assert seen == ["idle"]  # served only once the edge was applied
+
+    # Without the runner edge, a read after the ack always sees the turn still running.
+    call(fake, lambda c: c.send_message(session_id, "Again.", stable_id=new_stable_id()))
+    fake.interrupt_settles = False
+    call(fake, lambda c: c.interrupt(session_id))
+    assert call(fake, lambda c: c.get_session(session_id, include_items=False))["status"] == "running"
+    fake.finish_interrupt(session_id)
+    assert call(fake, lambda c: c.get_session(session_id, include_items=False))["status"] == "idle"

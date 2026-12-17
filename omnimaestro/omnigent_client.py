@@ -18,6 +18,7 @@ PAGE_SIZE = 100
 STALE_CURSOR_ATTEMPTS = 3  # full enumerations tried when a page cursor vanishes mid-walk (as Omnigent itself does)
 # `error` items Omnigent persists right after a native user message the TUI never recorded (not delivered).
 SKIPPED_CODES = ("native_prompt_not_recorded", "kiro_native_prompt_not_recorded")
+TEXT_BLOCKS = ("input_text", "text", "output_text")
 
 
 class OmnigentAPIError(OmnigentError):
@@ -70,9 +71,11 @@ def _normalized(text: str) -> str:
 
 
 def _user_text(item: dict) -> str | None:
+    """Text of a user message, its text blocks joined by newlines as Omnigent does (runtime/pending_inputs.py:984-996)."""
     if item.get("type") != "message" or item.get("role") != "user":
         return None
-    return "".join(part.get("text", "") for part in item.get("content") or [] if isinstance(part, dict))
+    parts = item.get("content") or []
+    return "\n".join(part["text"] for part in parts if isinstance(part, dict) and part.get("type") in TEXT_BLOCKS and isinstance(part.get("text"), str))
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,7 @@ class Delivery(enum.Enum):
     PENDING = "pending"  # queued, or possibly still in the runner's buffer: the session is busy; check again later
     MISSING = "missing"  # not there, and the session is quiescent: (re)send it
     SENT = "sent"  # `ensure_message` just sent it
+    ABSORBED = "absorbed"  # `ensure_message` sent it, but Omnigent swallowed it (an interrupt cancelled the first send): renew it
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,15 @@ def interrupt_confirmed(snapshot: dict) -> bool:
 
 def _queued(snapshot: dict) -> set[str]:
     return {entry.get("pending_id") for entry in snapshot.get("pending_inputs") or [] if isinstance(entry, dict)}
+
+
+def _unchanged(before: dict, after: dict) -> bool:
+    """Two snapshots of a session show the same moment: nothing started, ended, queued or asked in between."""
+    def state(snapshot: dict) -> tuple:
+        asked = {e.get("elicitation_id") for e in snapshot.get("pending_elicitations") or [] if isinstance(e, dict)}
+        return snapshot.get("status"), snapshot.get("active_response_id"), snapshot.get("updated_at"), _queued(snapshot), asked
+
+    return state(before) == state(after)
 
 
 def last_assistant_text(items: list[dict]) -> str | None:
@@ -358,37 +371,52 @@ class OmnigentClient:
                     raise
         raise AssertionError("unreachable")
 
+    async def _snapshot(self, session_id: str) -> dict:
+        return await self.get_session(session_id, include_items=False)
+
     async def delivery(self, out: Outgoing) -> Delivery:
         """Where the message stands: DELIVERED, PENDING (queued in `pending_inputs`, or the session is busy, so it may
-        still sit in the runner's buffer: Omnigent forgets a queued input after 600 s but the runner keeps it) or MISSING."""
-        snapshot = await self.get_session(out.session_id, include_items=False)
-        if out.pending_id in _queued(snapshot):
+        still sit in the runner's buffer: Omnigent forgets a queued input after 600 s but the runner keeps it) or MISSING.
+
+        The snapshot is read again after the items: MISSING only if the session stayed quiescent and unchanged meanwhile.
+        """
+        before = await self._snapshot(out.session_id)
+        if out.pending_id in _queued(before):
             return Delivery.PENDING
         if (await self._locate(out))[0]:
             return Delivery.DELIVERED
-        return Delivery.MISSING if quiescent(snapshot) else Delivery.PENDING
+        if not quiescent(before) or not _unchanged(before, await self._snapshot(out.session_id)):
+            return Delivery.PENDING
+        return Delivery.MISSING
 
     async def ensure_message(self, out: Outgoing) -> Delivery:
-        """Every attempt after the first: resend (same stable id) only when MISSING, returning SENT; else the state.
+        """Every attempt after the first: resend (same stable id) only when MISSING; else the state.
 
-        Any failure is raised; calling again checks first, so an ambiguous failure (no answer, 5xx) never sends a
-        delivered message twice.
+        A resend is SENT when it shows up queued or among the items right away. ABSORBED when it does not: Omnigent
+        answered with the cancelled first send's entry, which an interrupt left in its index (hidden, never delivered);
+        the caller must `renew_message`. Any failure is raised; calling again checks first, so an ambiguous failure
+        (no answer, 5xx) never sends a delivered message twice.
         """
         state = await self.delivery(out)
-        if state is Delivery.MISSING:
-            await self.send_outgoing(out)
+        if state is not Delivery.MISSING:
+            return state
+        answer = await self.send_outgoing(out)
+        if answer.get("pending_id") != out.pending_id:
+            return Delivery.SENT  # persisted (non-native): `item_id`
+        if out.pending_id in _queued(await self._snapshot(out.session_id)) or (await self._locate(out))[0]:
             return Delivery.SENT
-        return state
+        return Delivery.ABSORBED
 
     async def turn_end(self, out: Outgoing) -> TurnEnd | None:
         """The turn answering `out` (the engine's latest message to the session) as read from the snapshot, no SSE
         needed: None while it runs. Over when the session is quiescent, the message no longer queued and delivered, and
-        either an item follows it (`failed` if the status is) or the runner disconnected under it."""
-        snapshot = await self.get_session(out.session_id, include_items=False)
+        either an item follows it (`failed` if the status is) or the runner disconnected under it. The snapshot is read
+        again after the items and must not have changed (a turn may start between the two reads)."""
+        snapshot = await self._snapshot(out.session_id)
         if out.pending_id in _queued(snapshot) or not quiescent(snapshot):
             return None
         found, newer = await self._locate(out)
-        if not found:
+        if not found or not _unchanged(snapshot, await self._snapshot(out.session_id)):
             return None
         failed = snapshot.get("status") == "failed"
         error = snapshot.get("last_task_error") if failed else None
