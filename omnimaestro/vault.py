@@ -43,6 +43,7 @@ RESULT_RE = re.compile(r"^- \*\*Result:\*\* (passed|failed)$")
 EVIDENCE_RE = re.compile(r"^- \*\*Evidence:\*\*(?: (.*))?$")
 LOG_RE = re.compile(r"^- \*\*\[(\d+)\] (Generator|Evaluator \((approved|rejected)\)|Blocked):\*\*(?: (.*))?$")
 CARD_TITLE_RE = re.compile(r"^# (CARD-\d{2}): (.*)$")
+STABLE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 KEEP = object()  # "leave unchanged" for optional arguments where None is a meaningful value
 log = logging.getLogger(__name__)
@@ -152,7 +153,11 @@ class HeldAnswer:
     answered_at: str = ""
 
 
-def _effects(path: Path, raw) -> list[OwedEffect]:
+def _is_gen(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _effects(path: Path, raw, gen: int) -> list[OwedEffect]:
     if not isinstance(raw, list):
         raise VaultError(f"{path}: `owed` must be a list of effects")
     effects = []
@@ -161,8 +166,12 @@ def _effects(path: Path, raw) -> list[OwedEffect]:
             raise VaultError(f"{path}: invalid owed effect {entry!r}")
         effect = OwedEffect(entry.get("type"), entry.get("id"), entry.get("gen"), entry.get("data") or {})
         _check(path, "owed effect type", effect.type, EFFECT_TYPES)
-        if not isinstance(effect.id, str) or not effect.id or not isinstance(effect.gen, int) or not isinstance(effect.data, dict):
+        if not isinstance(effect.id, str) or not effect.id or not _is_gen(effect.gen) or not isinstance(effect.data, dict):
             raise VaultError(f"{path}: invalid owed effect {entry!r}; expected a non-empty id, an integer gen and a data mapping")
+        if effect.type == "message" and not STABLE_ID_RE.match(effect.id):
+            raise VaultError(f"{path}: invalid owed message id {effect.id!r}; expected the Omnigent stable_id (32 lowercase hex)")
+        if effect.gen > gen:
+            raise VaultError(f"{path}: owed effect {effect.id} has gen {effect.gen}, newer than the file's gen {gen}")
         effects.append(effect)
     ids = [effect.id for effect in effects]
     if len(set(ids)) != len(ids):
@@ -189,14 +198,14 @@ def _held(path: Path, raw) -> list[HeldAnswer]:
 def _control(path: Path, meta: dict) -> dict:
     """`gen`, `owed` and `held_answers` of a frontmatter (absent = 0 / none, as written before they existed)."""
     gen = meta.get("gen", 0)
-    if not isinstance(gen, int) or isinstance(gen, bool) or gen < 0:
+    if not _is_gen(gen):
         raise VaultError(f"{path}: invalid gen {gen!r}; expected a non-negative integer")
-    return {"gen": gen, "owed": _effects(path, meta.get("owed") or []), "held_answers": _held(path, meta.get("held_answers") or [])}
+    return {"gen": gen, "owed": _effects(path, meta.get("owed") or [], gen), "held_answers": _held(path, meta.get("held_answers") or [])}
 
 
 def _control_meta(item) -> dict:
     """The control fields to write, omitted while at their default."""
-    return ({"gen": item.gen} if item.gen else {}) | (
+    return ({"gen": item.gen} if item.gen != 0 else {}) | (
         {"owed": [asdict(effect) for effect in item.owed]} if item.owed else {}
     ) | ({"held_answers": [asdict(answer) for answer in item.held_answers]} if item.held_answers else {})
 
@@ -366,6 +375,7 @@ ENGINE_FIELDS = (
 )  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
 HIDDEN_FROM_AGENTS = frozenset(ENGINE_FIELDS + DOCUMENT_OPTIONAL + CONTROL)  # engine control fields of every vault file
+DOCUMENT_USER_FIELDS = frozenset(("attention", "question"))
 
 
 def _validate_card(path: Path, card: Card) -> None:
@@ -409,9 +419,11 @@ def _render_card(card: Card) -> str:
 
 
 def agent_view(path: Path) -> str:
-    """A vault file (card, SPEC.md or PLAN.md) as the agents see it: without the engine control fields."""
+    """A vault file (card, SPEC.md or PLAN.md) as the agents see it: without the engine control fields, nor (SPEC.md,
+    PLAN.md) the document's `attention` and pending question, which are the user's."""
     meta, body = _load(path)
-    return _dump({name: value for name, value in meta.items() if name not in HIDDEN_FROM_AGENTS}, body)
+    hidden = HIDDEN_FROM_AGENTS | (DOCUMENT_USER_FIELDS if path.name in ("SPEC.md", "PLAN.md") else frozenset())
+    return _dump({name: value for name, value in meta.items() if name not in hidden}, body)
 
 
 def _card_sections(path: Path, body: str) -> tuple[re.Match, dict[str, list[str]]]:

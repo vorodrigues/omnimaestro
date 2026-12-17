@@ -518,7 +518,7 @@ class Engine:
         if not workspace.is_dir():
             return False
         try:
-            runner = (await self.client.launch_runner(self.setup.host_id, session, workspace))["runner_id"]
+            runner = (await self.client.relaunch_runner(self.setup.host_id, session, workspace))["runner_id"]  # clear, then launch
             for _ in range(int(RUNNER_TIMEOUT / RUNNER_POLL)):
                 status = await self.client.runner_status(runner)
                 if status.get("online") is True or status.get("status") == "online":

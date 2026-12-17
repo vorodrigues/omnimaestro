@@ -9,7 +9,7 @@ import pytest
 from fake_omnigent import HOST_ID, FakeOmnigent
 from omnimaestro.omnigent import OmnigentError
 from omnimaestro.omnigent_client import (
-    LABEL_KEY, OmnigentAPIError, OmnigentClient, StreamEvent, new_stable_id, pending_id, session_key, turn_settled,
+    LABEL_KEY, Delivery, OmnigentAPIError, OmnigentClient, Outgoing, StreamEvent, TurnEnd, new_stable_id, pending_id, session_key,
 )
 
 
@@ -94,67 +94,165 @@ def test_an_unknown_cursor_is_a_stale_cursor_and_a_vanished_page_cursor_restarts
 # --- Sends with a stable id, checked before any resend ---------------------------------------------
 
 
+def busy(fake, tmp_path) -> str:
+    """A session whose turn runs (its first message was taken) and whose TUI takes no further input yet."""
+    session_id = new_session(fake, tmp_path)
+    call(fake, lambda c: c.send_message(session_id, "Build CARD-01.", stable_id=new_stable_id()))
+    fake.hold_inputs.add(session_id)
+    return session_id
+
+
 def test_after_an_ambiguous_failure_a_delivered_message_is_recognized_and_not_sent_again(fake, tmp_path):
-    session_id, stable_id = new_session(fake, tmp_path), new_stable_id()
+    session_id = new_session(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
     fake.drop_response("POST", events_path(session_id))  # applied, never answered
     with pytest.raises(OmnigentError) as error:
-        call(fake, lambda c: c.ensure_message(session_id, "Build CARD-01.", stable_id))
+        call(fake, lambda c: c.send_outgoing(out))
     assert not isinstance(error.value, OmnigentAPIError)
 
-    assert call(fake, lambda c: c.message_delivered(session_id, stable_id, text="Build CARD-01.")) is True
-    assert call(fake, lambda c: c.ensure_message(session_id, "Build CARD-01.", stable_id)) is False
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.DELIVERED
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.DELIVERED
     posts = fake.calls("POST", events_path(session_id))
-    assert len(posts) == 1 and posts[0].json["data"]["stable_id"] == stable_id
+    assert len(posts) == 1 and posts[0].json["data"]["stable_id"] == out.stable_id
     assert user_texts(fake, session_id) == ["Build CARD-01."]
 
 
-def test_a_message_still_queued_counts_as_delivered(fake, tmp_path):
-    session_id, stable_id = new_session(fake, tmp_path), new_stable_id()
+def test_a_message_still_queued_is_pending_and_never_sent_twice(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
     fake.hold_inputs.add(session_id)  # the TUI has not taken it yet
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
     fake.drop_response("POST", events_path(session_id))
     with pytest.raises(OmnigentError):
-        call(fake, lambda c: c.send_message(session_id, "Build CARD-01.", stable_id=stable_id))
+        call(fake, lambda c: c.send_outgoing(out))
     snapshot = call(fake, lambda c: c.get_session(session_id, include_items=False))
-    assert [e["pending_id"] for e in snapshot["pending_inputs"]] == [pending_id(session_id, stable_id)]
-    assert call(fake, lambda c: c.ensure_message(session_id, "Build CARD-01.", stable_id)) is False
-    # Omnigent itself absorbs a resend while the first one is queued.
-    assert call(fake, lambda c: c.send_message(session_id, "Build CARD-01.", stable_id=stable_id))["pending_id"] == pending_id(session_id, stable_id)
+    assert [e["pending_id"] for e in snapshot["pending_inputs"]] == [out.pending_id]
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.PENDING
+    # Omnigent itself absorbs a resend while the first one is indexed.
+    assert call(fake, lambda c: c.send_outgoing(out))["pending_id"] == out.pending_id
     fake.consume(session_id)
     assert user_texts(fake, session_id) == ["Build CARD-01."]
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.DELIVERED
 
 
 def test_a_message_that_never_arrived_is_sent_again_with_the_same_stable_id(fake, tmp_path):
-    session_id, stable_id = new_session(fake, tmp_path), new_stable_id()
+    session_id = new_session(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
     fake.script("POST", events_path(session_id), 502, {"error": {"code": "bad_gateway", "message": "upstream"}})
     with pytest.raises(OmnigentAPIError):
-        call(fake, lambda c: c.ensure_message(session_id, "Build CARD-01.", stable_id))
+        call(fake, lambda c: c.send_outgoing(out))
     fake.overrides.clear()
-    assert call(fake, lambda c: c.message_delivered(session_id, stable_id, text="Build CARD-01.")) is False
-    assert call(fake, lambda c: c.ensure_message(session_id, "Build CARD-01.", stable_id)) is True
-    assert [r.json["data"]["stable_id"] for r in fake.calls("POST", events_path(session_id))] == [stable_id, stable_id]
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.MISSING
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.SENT
+    assert [r.json["data"]["stable_id"] for r in fake.calls("POST", events_path(session_id))] == [out.stable_id, out.stable_id]
     assert user_texts(fake, session_id) == ["Build CARD-01."]
 
 
-def test_a_repeated_text_is_told_apart_by_the_item_it_was_sent_after(fake, tmp_path):
-    session_id = new_session(fake, tmp_path)
-    call(fake, lambda c: c.ensure_message(session_id, "Please end with the final JSON.", new_stable_id()))
-    fake.reply(session_id, "Still working.")
-    after, second = call(fake, lambda c: c.last_item_id(session_id)), new_stable_id()
+def test_a_missing_message_is_only_resent_once_the_session_is_quiescent(fake, tmp_path):
+    session_id = busy(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Then CARD-02."))
     fake.script("POST", events_path(session_id), 502, {"error": {"code": "bad_gateway", "message": "upstream"}})
     with pytest.raises(OmnigentAPIError):
-        call(fake, lambda c: c.ensure_message(session_id, "Please end with the final JSON.", second, after=after))
+        call(fake, lambda c: c.send_outgoing(out))
     fake.overrides.clear()
-    assert call(fake, lambda c: c.message_delivered(session_id, second, text="Please end with the final JSON.")) is True  # fooled
-    assert call(fake, lambda c: c.message_delivered(session_id, second, text="Please end with the final JSON.", after=after)) is False
-    assert call(fake, lambda c: c.ensure_message(session_id, "Please end with the final JSON.", second, after=after)) is True
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.PENDING  # busy: it could sit in the runner's buffer
+    fake.reply(session_id, "CARD-01 done.")
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.SENT
+
+
+def test_the_bound_tells_a_repeated_text_apart_and_is_required(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    first = call(fake, lambda c: c.prepare_message(session_id, "Please end with the final JSON."))
+    call(fake, lambda c: c.send_outgoing(first))
+    fake.reply(session_id, "Still working.")
+    second = call(fake, lambda c: c.prepare_message(session_id, "Please end with the final JSON."))
+    assert second.after == fake.sessions[session_id]["items"][-1]["id"]
+    fake.script("POST", events_path(session_id), 502, {"error": {"code": "bad_gateway", "message": "upstream"}})
+    with pytest.raises(OmnigentAPIError):
+        call(fake, lambda c: c.send_outgoing(second))
+    fake.overrides.clear()
+    assert call(fake, lambda c: c.delivery(second)) is Delivery.MISSING  # the first one is before its bound
+    assert call(fake, lambda c: c.ensure_message(second)) is Delivery.SENT
     assert user_texts(fake, session_id) == ["Please end with the final JSON."] * 2
+    with pytest.raises(TypeError):
+        Outgoing(session_id, "text", new_stable_id())  # no bound, no Outgoing
+
+
+def test_a_message_the_tui_never_recorded_is_not_delivered_nor_ends_a_turn(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    fake.hold_inputs.add(session_id)
+    lost = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(lost))
+    later = call(fake, lambda c: c.prepare_message(session_id, "Also check the docs."))
+    call(fake, lambda c: c.send_outgoing(later))
+    fake.skip_native(session_id)  # the user message + `native_prompt_not_recorded` pair
+    fake.consume(session_id)
+    fake.reply(session_id, "Docs checked.")
+    assert [i["type"] for i in fake.sessions[session_id]["items"]] == ["message", "error", "message", "message"]
+
+    assert call(fake, lambda c: c.delivery(lost)) is Delivery.MISSING
+    assert call(fake, lambda c: c.turn_end(lost)) is None  # the error item and the later turn are not its answer
+    assert call(fake, lambda c: c.turn_end(later)) == TurnEnd()
+    assert call(fake, lambda c: c.ensure_message(lost)) is Delivery.SENT  # same stable id: the skipped entry is gone
+    fake.consume(session_id)
+    assert call(fake, lambda c: c.delivery(lost)) is Delivery.DELIVERED
+    assert call(fake, lambda c: c.turn_end(lost)) is None
+    fake.reply(session_id, "CARD-01 built.")
+    assert call(fake, lambda c: c.turn_end(lost)) == TurnEnd()
+
+
+def test_a_message_cancelled_by_an_interrupt_is_renewed_under_a_fresh_stable_id(fake, tmp_path):
+    session_id = busy(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Then CARD-02."))
+    call(fake, lambda c: c.send_outgoing(out))
+    call(fake, lambda c: c.interrupt(session_id))
+    assert call(fake, lambda c: c.interrupt_settled(session_id)) is True
+    assert call(fake, lambda c: c.get_session(session_id))["pending_inputs"] == []  # flagged, hidden
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.MISSING
+    # Resending under the old stable id is absorbed by the cancelled entry: it never arrives.
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.SENT
+    fake.consume(session_id)
+    assert user_texts(fake, session_id) == ["Build CARD-01."]
+
+    renewed = call(fake, lambda c: c.renew_message(out))
+    assert (renewed.text, renewed.session_id) == (out.text, out.session_id) and renewed.stable_id != out.stable_id
+    call(fake, lambda c: c.send_outgoing(renewed))
+    fake.consume(session_id)
+    assert user_texts(fake, session_id) == ["Build CARD-01.", "Then CARD-02."]
+    assert call(fake, lambda c: c.delivery(renewed)) is Delivery.DELIVERED
+
+
+def test_a_message_queued_past_the_pending_input_ttl_is_still_delivered_and_not_resent(fake, tmp_path):
+    session_id = busy(fake, tmp_path)  # a long turn
+    out = call(fake, lambda c: c.prepare_message(session_id, "Then CARD-02."))
+    call(fake, lambda c: c.send_outgoing(out))
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.PENDING
+    fake.advance(601)  # Omnigent forgets the queued input; the runner still holds it
+    assert call(fake, lambda c: c.get_session(session_id))["pending_inputs"] == []
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.PENDING  # the turn still runs: no resend
+    fake.reply(session_id, "CARD-01 done.")
+    fake.consume(session_id)  # the runner pastes its buffer once the turn is over
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.DELIVERED
+    assert user_texts(fake, session_id) == ["Build CARD-01.", "Then CARD-02."]
+    assert len([r for r in fake.calls("POST", events_path(session_id)) if r.json.get("type") == "message"]) == 2
+
+
+def test_accepted_limitation_a_message_past_the_ttl_seen_quiescent_before_the_runner_pastes_it_is_duplicated(fake, tmp_path):
+    session_id = busy(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Then CARD-02."))
+    call(fake, lambda c: c.send_outgoing(out))
+    fake.advance(601)
+    fake.reply(session_id, "CARD-01 done.")  # quiescent, and the runner has not pasted its buffer yet
+    assert call(fake, lambda c: c.ensure_message(out)) is Delivery.SENT  # the index forgot it: forwarded again
+    fake.consume(session_id)
+    assert user_texts(fake, session_id) == ["Build CARD-01.", "Then CARD-02.", "Then CARD-02."]
 
 
 def test_a_non_native_session_keeps_the_stable_id_as_the_item_id(fake, tmp_path):
-    session_id, stable_id = new_session(fake, tmp_path, harness="claude-sdk"), new_stable_id()
-    assert call(fake, lambda c: c.send_message(session_id, "hello", stable_id=stable_id)) == {"queued": True, "item_id": stable_id}
-    assert call(fake, lambda c: c.send_message(session_id, "hello", stable_id=stable_id)) == {"queued": True, "item_id": stable_id}
-    assert call(fake, lambda c: c.message_delivered(session_id, stable_id)) is True  # by id, no text needed
+    session_id = new_session(fake, tmp_path, harness="claude-sdk")
+    out = call(fake, lambda c: c.prepare_message(session_id, "hello"))
+    assert call(fake, lambda c: c.send_outgoing(out)) == {"queued": True, "item_id": out.stable_id}
+    assert call(fake, lambda c: c.send_outgoing(out)) == {"queued": True, "item_id": out.stable_id}
+    assert call(fake, lambda c: c.delivery(out)) is Delivery.DELIVERED
     assert user_texts(fake, session_id) == ["hello"]
 
 
@@ -164,13 +262,14 @@ def test_a_non_native_session_keeps_the_stable_id_as_the_item_id(fake, tmp_path)
 def test_a_session_created_with_its_key_is_found_by_listing(fake, tmp_path):
     key = session_key("alpha", 7, "CARD-02")
     assert key == "alpha/PLAN-007/CARD-02"
-    started = time.time()
     for n in range(130):  # more than one page of sessions
         new_session(fake, tmp_path, agent_id=f"agent-{n % 2}", labels={LABEL_KEY: session_key("alpha", 7, f"CARD-{n + 10}")})
+    started = time.time()  # the bound, taken right before the create
     wanted = new_session(fake, tmp_path, agent_id="agent-0", key=key, labels={"other": "kept"})
     for n in range(120):
         new_session(fake, tmp_path, agent_id="agent-1")
     assert fake.calls("POST", "/v1/sessions")[130].json["labels"] == {"other": "kept", LABEL_KEY: key}
+    assert isinstance(fake.sessions[wanted]["created_at"], int)
 
     assert [s["id"] for s in call(fake, lambda c: c.find_sessions(key))] == [wanted]
     assert [s["id"] for s in call(fake, lambda c: c.find_sessions(key, agent_id="agent-0", created_after=started))] == [wanted]
@@ -181,42 +280,88 @@ def test_a_session_created_with_its_key_is_found_by_listing(fake, tmp_path):
     assert [s["id"] for s in call(fake, lambda c: c.find_sessions(key, include_archived=True))] == [wanted]
 
 
+def test_a_session_created_in_the_bound_s_own_second_is_never_cut_off(fake, tmp_path):
+    older = new_session(fake, tmp_path, key="alpha/PLAN-001/SPEC")
+    wanted = new_session(fake, tmp_path, key="alpha/PLAN-001/SPEC")
+    fake.sessions[older]["created_at"] = 1_000_000_000 - 1
+    fake.sessions[wanted]["created_at"] = 1_000_000_000
+    found = call(fake, lambda c: c.find_sessions("alpha/PLAN-001/SPEC", created_after=1_000_000_000.97))
+    assert [s["id"] for s in found] == [wanted]
+
+
+def test_labels_patched_later_are_merged(fake, tmp_path):
+    session_id = new_session(fake, tmp_path, key="alpha/PLAN-001/SPEC")
+    call(fake, lambda c: c._request("PATCH", f"/v1/sessions/{session_id}", json={"labels": {"other": "x"}}))
+    assert fake.sessions[session_id]["labels"] == {LABEL_KEY: "alpha/PLAN-001/SPEC", "other": "x"}
+
+
 # --- Turn end, read from the snapshot ----------------------------------------------------------------
 
 
-def test_the_turn_end_predicate_waits_for_the_queued_input_the_question_and_the_response(fake, tmp_path):
-    session_id, stable_id, text = new_session(fake, tmp_path), new_stable_id(), "Build CARD-01."
-    ended = lambda: call(fake, lambda c: c.turn_ended(session_id, stable_id, text=text))  # noqa: E731
+def test_the_turn_end_waits_for_the_queued_input_the_response_and_an_item_after_the_message(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
     fake.hold_inputs.add(session_id)
-    call(fake, lambda c: c.ensure_message(session_id, text, stable_id))
-    assert ended() is False  # still in pending_inputs (the session itself is idle)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    ended = lambda: call(fake, lambda c: c.turn_end(out))  # noqa: E731
+    call(fake, lambda c: c.send_outgoing(out))
+    assert ended() is None  # still in pending_inputs (the session itself is idle)
     fake.consume(session_id)
     snapshot = call(fake, lambda c: c.get_session(session_id, include_items=False))
     assert snapshot["status"] == "running" and snapshot["active_response_id"].startswith("resp_claude_")
-    assert ended() is False  # a response is active
-    fake.sessions[session_id]["pending_elicitations"] = [{"elicitation_id": "elicit_claude_1", "params": {}}]
+    assert ended() is None  # a response is active
     fake.sessions[session_id] |= {"status": "idle", "active_response_id": None}
-    assert ended() is False  # a question is pending (and nothing came after the message yet)
-    fake.sessions[session_id]["pending_elicitations"] = []
-    assert ended() is False  # idle, but no item after our message
+    assert ended() is None  # idle, but no item after our message
     fake.reply(session_id, '{"status": "completed", "summary": "Done."}', response_id=None)
-    assert ended() is True
+    assert ended() == TurnEnd()
     # The SSE turn end carried no response id: the stream hint would have missed it.
     [idle] = [e for e in stream(fake, session_id) if e.event == "session.status"]
     assert idle.data == {"status": "idle", "response_id": None} and not idle.is_turn_end
-    assert not turn_settled({"status": "idle", "pending_inputs": [{"pending_id": pending_id(session_id, stable_id)}]}, [pending_id(session_id, stable_id)])
+
+
+def test_only_a_pending_question_keeps_an_otherwise_ended_turn_open(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(out))
+    fake.reply(session_id, "Which catalog should I use?")
+    assert call(fake, lambda c: c.turn_end(out)) == TurnEnd()
+    fake.sessions[session_id]["pending_elicitations"] = [{"elicitation_id": "elicit_claude_1", "params": {}}]
+    snapshot = call(fake, lambda c: c.get_session(session_id, include_items=False))
+    assert (snapshot["status"], snapshot["active_response_id"], snapshot["pending_inputs"]) == ("idle", None, [])
+    assert call(fake, lambda c: c.turn_end(out)) is None
+    fake.sessions[session_id]["pending_elicitations"] = []
+    assert call(fake, lambda c: c.turn_end(out)) == TurnEnd()
+
+
+def test_a_failed_turn_is_a_turn_end_with_its_error(fake, tmp_path):
+    session_id = new_session(fake, tmp_path)
+    out = call(fake, lambda c: c.prepare_message(session_id, "Build CARD-01."))
+    call(fake, lambda c: c.send_outgoing(out))
+    fake.fail_turn(session_id)  # StopFailure, before any output: may be the previous turn's sticky status
+    assert call(fake, lambda c: c.turn_end(out)) is None
+    fake.sessions[session_id]["items"].append({"id": "item_err", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "API Error: 529"}]})
+    failed = call(fake, lambda c: c.turn_end(out))
+    assert failed == TurnEnd(True, {"code": "executor_error", "message": "API Error: 529 Overloaded"})
+
+    retry = call(fake, lambda c: c.prepare_message(session_id, "Try again."))
+    call(fake, lambda c: c.send_outgoing(retry))  # the next turn's busy edge clears the sticky failure
+    assert call(fake, lambda c: c.get_session(session_id))["status"] == "running"
+    assert call(fake, lambda c: c.turn_end(retry)) is None
+    fake.disconnect_runner(session_id)  # no output after the message, but the runner is gone
+    assert call(fake, lambda c: c.turn_end(retry)) == TurnEnd(True, {"code": "runner_disconnected", "message": "Runner disconnected unexpectedly."})
 
 
 def test_the_turn_end_of_an_earlier_message_does_not_end_the_turn_of_a_later_one(fake, tmp_path):
-    session_id, first, second = new_session(fake, tmp_path), new_stable_id(), new_stable_id()
-    call(fake, lambda c: c.ensure_message(session_id, "First.", first))
+    session_id = new_session(fake, tmp_path)
+    first = call(fake, lambda c: c.prepare_message(session_id, "First."))
+    call(fake, lambda c: c.send_outgoing(first))
     fake.reply(session_id, "Answer one.")
-    call(fake, lambda c: c.ensure_message(session_id, "Second.", second))
+    second = call(fake, lambda c: c.prepare_message(session_id, "Second."))
+    call(fake, lambda c: c.send_outgoing(second))
     fake.sessions[session_id] |= {"status": "idle", "active_response_id": None}  # e.g. between two edges
-    assert call(fake, lambda c: c.turn_ended(session_id, first, text="First.")) is True
-    assert call(fake, lambda c: c.turn_ended(session_id, second, text="Second.")) is False
+    assert call(fake, lambda c: c.turn_end(first)) == TurnEnd()
+    assert call(fake, lambda c: c.turn_end(second)) is None
     fake.reply(session_id, "Answer two.")
-    assert call(fake, lambda c: c.turn_ended(session_id, second, text="Second.")) is True
+    assert call(fake, lambda c: c.turn_end(second)) == TurnEnd()
 
 
 # --- Interrupt confirmation ---------------------------------------------------------------------------
@@ -245,15 +390,21 @@ def test_an_interrupt_is_confirmed_only_once_the_snapshot_is_idle(fake, tmp_path
     assert call(fake, lambda c: c.interrupt_settled("missing")) is True  # a deleted session runs nothing
 
 
-def test_a_delivered_interrupt_drops_the_queued_inputs(fake, tmp_path):
-    session_id = new_session(fake, tmp_path)
-    call(fake, lambda c: c.send_message(session_id, "One.", stable_id=new_stable_id()))
-    fake.hold_inputs.add(session_id)
-    queued = new_stable_id()
-    call(fake, lambda c: c.send_message(session_id, "Two.", stable_id=queued))
+def test_an_interrupt_flags_the_queued_inputs_which_absorb_resends_until_the_ttl(fake, tmp_path):
+    session_id = busy(fake, tmp_path)
+    stable_id = new_stable_id()
+    call(fake, lambda c: c.send_message(session_id, "Two.", stable_id=stable_id))
     call(fake, lambda c: c.interrupt(session_id))
     assert call(fake, lambda c: c.get_session(session_id))["pending_inputs"] == []
-    assert call(fake, lambda c: c.message_delivered(session_id, queued, text="Two.")) is False
+    absorbed = call(fake, lambda c: c.send_message(session_id, "Two.", stable_id=stable_id))
+    assert absorbed["pending_id"] == pending_id(session_id, stable_id)
+    fake.consume(session_id)
+    assert user_texts(fake, session_id) == ["Build CARD-01."]  # the runner dropped it, the resend never went out
+    fake.advance(601)
+    fake.hold_inputs.add(session_id)
+    call(fake, lambda c: c.send_message(session_id, "Two.", stable_id=stable_id))  # evicted: forwarded again
+    fake.consume(session_id)
+    assert user_texts(fake, session_id) == ["Build CARD-01.", "Two."]
 
 
 # --- Elicitations: unknown ids are accepted, expiry, answers only to pending ids -------------------------
@@ -285,12 +436,27 @@ def test_an_expired_elicitation_leaves_the_snapshot_as_unanswered(fake, tmp_path
 # --- Runners ---------------------------------------------------------------------------------------------
 
 
-def test_runner_status_tells_whether_a_launched_runner_is_online(fake, tmp_path):
+def test_a_bound_runner_must_be_cleared_before_a_launch_and_retry_session_relaunches(fake, tmp_path):
     session_id = new_session(fake, tmp_path)
-    launched = call(fake, lambda c: c.launch_runner(HOST_ID, session_id, tmp_path))
-    assert call(fake, lambda c: c.runner_status(launched["runner_id"])) == {"runner_id": launched["runner_id"], "online": True}
+    bound = fake.sessions[session_id]["runner_id"]
+    assert call(fake, lambda c: c.runner_status(bound)) == {"runner_id": bound, "online": True}
+    with pytest.raises(OmnigentAPIError) as error:
+        call(fake, lambda c: c.launch_runner(HOST_ID, session_id, tmp_path))
+    assert (error.value.status, error.value.body) == (400, {"detail": "session already has a runner bound"})
+
+    launched = call(fake, lambda c: c.relaunch_runner(HOST_ID, session_id, tmp_path))  # clear, then launch
+    assert fake.calls("PATCH", f"/v1/sessions/{session_id}")[-1].json == {"runner_id": ""}
+    assert call(fake, lambda c: c.runner_status(launched["runner_id"]))["online"] is True
+    assert call(fake, lambda c: c.runner_status(bound))["online"] is False
     assert call(fake, lambda c: c.get_session(session_id))["runner_id"] == launched["runner_id"]
-    fake.runners_come_online = False
-    stuck = call(fake, lambda c: c.launch_runner(HOST_ID, session_id, tmp_path))
-    assert call(fake, lambda c: c.runner_status(stuck["runner_id"]))["online"] is False
     assert call(fake, lambda c: c.runner_status("runner_unknown"))["online"] is False
+
+    assert call(fake, lambda c: c.retry_session(session_id)) == {"queued": False, "recovered": False, "recovery": "already_connected"}
+    fake.disconnect_runner(session_id)
+    assert call(fake, lambda c: c.retry_session(session_id)) == {"queued": False, "recovered": True, "recovery": "runner_relaunched"}
+    assert call(fake, lambda c: c.get_session(session_id))["runner_online"] is True
+    fake.disconnect_runner(session_id)
+    fake.runners_come_online = False
+    with pytest.raises(OmnigentAPIError) as error:
+        call(fake, lambda c: c.retry_session(session_id))
+    assert (error.value.status, error.value.code) == (503, "runner_unavailable")

@@ -7,13 +7,17 @@ It records every request, keeps agents/projects/sessions in memory, and lets tes
 and queues the turn-end SSE event for the next stream connection only (`fake.once[session_id]`).
 
 Real-Omnigent semantics mirrored (refs relative to the installed `omnigent/` package, 0.20.0):
-- messages of claude-native sessions wait in `pending_inputs` until the TUI takes them (`fake.hold_inputs`, then
-  `fake.consume`), are deduplicated by `data.stable_id` only while still pending, and come back as items with an id of
-  their own; other harnesses persist them under the stable id (see `post_message`);
+- messages of claude-native sessions wait in the runner buffer and in `pending_inputs` until the TUI takes them
+  (`fake.hold_inputs`, then `fake.consume`, or `fake.skip_native` for one it never records), are deduplicated by
+  `data.stable_id` only while the server index still has them (TTL `fake.pending_ttl`, clock `fake.advance`), and come
+  back as items with an id of their own; other harnesses persist them under the stable id (see `post_message`);
+- a turn can end `failed` (`fake.fail_turn`, `fake.disconnect_runner`), sticky until the next turn;
 - an interrupt is acknowledged before it has any effect on `status` (`fake.interrupt_settles`, `fake.finish_interrupt`);
 - resolving an unknown or already resolved elicitation is accepted (202); `fake.expire_elicitation` plays the 24 h expiry;
 - item and session listing page with cursors, and an unknown cursor is a 400 `stale_cursor`;
-- runners are tracked: their status says whether a launched runner is online (`fake.runners_come_online`);
+- runners are tracked and bound to sessions: a launch is refused while one is bound (`PATCH {runner_id: ""}` clears it,
+  `retry_session` relaunches); their status says whether a runner is online (`fake.runners_come_online`);
+- PATCH merges labels;
 - a turn may end with a null `response_id` (`fake.reply(..., response_id=None)`).
 `fake.drop_response(method, path)` applies the next such request and then closes the connection without an answer
 (an ambiguous failure for the client).
@@ -71,11 +75,6 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
-def snapshot_inputs(session: dict) -> list[dict]:
-    """Snapshot shape of the queued inputs: `pending_id` and `content` only (runtime/pending_inputs.py:920-950)."""
-    return [{"pending_id": e["pending_id"], "content": e["content"]} for e in session.get("pending_inputs", [])]
-
-
 def page(request, rows: list[dict], *, default_limit: int, default_order: str) -> tuple[int, dict]:
     """Keyset paging of `rows` (oldest first) as the conversation store does
     (stores/conversation_store/sqlalchemy_store.py:2310-2392): `after` is further in the sort order, `before` the other way."""
@@ -118,6 +117,13 @@ class FakeOmnigent:
         self.projects: list[dict] = []
         self.sessions: dict[str, dict] = {}
         self.runners: dict[str, dict] = {}  # runner_id -> {session_id, online}
+        # Native inputs live in two places, as in Omnigent: the server's pending-input index (snapshot
+        # `pending_inputs`, stable_id dedupe; evicted after `pending_ttl`) and the runner's buffer (pasted into the TUI
+        # when it takes them, whatever the index says). runtime/pending_inputs.py:119-123, 334-350; runner/app.py:6533-6596.
+        self.inputs: dict[str, list[dict]] = {}  # session -> index entries {pending_id, content, stable_id, at, interrupted}
+        self.buffers: dict[str, list[dict]] = {}  # session -> runner buffer entries {pending_id, content}
+        self.pending_ttl = 600.0  # runtime/pending_inputs.py:124 (_TTL_S)
+        self.clock = 0.0  # seconds added to the monotonic clock (`advance`)
         self.hold_inputs: set[str] = set()  # sessions whose TUI does not take queued inputs yet
         self.interrupt_settles = True  # a delivered interrupt makes the session idle right after the ack
         self.runners_come_online = True  # a launched runner registers its tunnel
@@ -129,42 +135,90 @@ class FakeOmnigent:
     def script(self, method: str, path: str, status: int, body) -> None:
         self.overrides[(method, path)] = (status, body)
 
+    def now(self) -> float:
+        return time.monotonic() + self.clock
+
+    def advance(self, seconds: float) -> None:
+        self.clock += seconds
+
     def reply(self, session_id: str, text: str, *, response_id: str | None | object = KEEP) -> None:
         """End the turn with an assistant message. The turn-end `session.status` idle carries the turn's
         `resp_claude_*` id, or `response_id` (None: the Stop-edge id can be null, harnesses/claude_native/forwarder.py:250)."""
         item = {"id": "item_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
         session = self.sessions[session_id]
         session["items"] = [*session.get("items", []), item]
-        session["updated_at"] = time.time()
+        session["updated_at"] = int(time.time())
         rid = session.get("active_response_id") or "resp_claude_" + uuid.uuid4().hex
         self._settle(session_id, rid if response_id is KEEP else response_id)
 
-    def _settle(self, session_id: str, response_id: str | None) -> None:
+    def _settle(self, session_id: str, response_id: str | None, status: str = "idle", error: dict | None = None) -> None:
         # The active-response cache is dropped on a non-running status (server/routes/_sessions/helpers.py:4958).
         session = self.sessions[session_id]
-        session["status"], session["active_response_id"] = "idle", None
-        self._emit(session_id, "session.status", {"status": "idle", "response_id": response_id})
+        session["status"], session["active_response_id"] = status, None
+        if error is not None:
+            session["last_task_error"] = error
+        self._emit(session_id, "session.status", {"status": status, "response_id": response_id} | ({"error": error} if error else {}))
+
+    def fail_turn(self, session_id: str, error: dict | None = None) -> None:
+        """`StopFailure`: the turn ends `failed`, sticky until the next busy edge (harnesses/claude_native/forwarder.py:243-251),
+        with `last_task_error` on the snapshot (server/schemas.py:2300-2310)."""
+        self._settle(session_id, None, "failed", error or {"code": "executor_error", "message": "API Error: 529 Overloaded"})
+
+    def disconnect_runner(self, session_id: str) -> None:
+        """The runner goes away mid-turn: `failed` with `runner_disconnected` (server/routes/_sessions/orchestration.py:8885-8898)."""
+        session = self.sessions[session_id]
+        self.runners.get(session.get("runner_id"), {})["online"] = False
+        session["runner_online"] = False
+        self._settle(session_id, None, "failed", {"code": "runner_disconnected", "message": "Runner disconnected unexpectedly."})
 
     def _emit(self, session_id: str, event: str, data) -> None:
         with self.once_lock:
             self.once.setdefault(session_id, []).append(sse(event, data))
 
+    def _index(self, session_id: str) -> list[dict]:
+        """The live index entries: older than the TTL are evicted on every read (runtime/pending_inputs.py:334-350)."""
+        live = [e for e in self.inputs.get(session_id, []) if self.now() - e["at"] <= self.pending_ttl]
+        self.inputs[session_id] = live
+        return live
+
+    def snapshot_inputs(self, session_id: str) -> list[dict]:
+        """Snapshot `pending_inputs`: `pending_id` and `content` of the live entries not cancelled by an interrupt
+        (runtime/pending_inputs.py:920-962)."""
+        return [{"pending_id": e["pending_id"], "content": e["content"]} for e in self._index(session_id) if not e["interrupted"]]
+
+    def _drain(self, session_id: str, pending_id: str) -> None:
+        self.inputs[session_id] = [e for e in self._index(session_id) if e["pending_id"] != pending_id]
+
     def consume(self, session_id: str) -> None:
-        """The TUI takes the queued inputs: each is mirrored back as a user item and starts a turn."""
+        """The TUI takes the buffered inputs: each is mirrored back as a user item (draining its index entry, if still
+        there) and starts a turn."""
         self.hold_inputs.discard(session_id)
-        session = self.sessions[session_id]
-        pending, session["pending_inputs"] = session["pending_inputs"], []
-        for entry in pending:
+        for entry in self.buffers.pop(session_id, []):
+            self._drain(session_id, entry["pending_id"])
             self._mirror(session_id, entry["content"])
+
+    def skip_native(self, session_id: str) -> None:
+        """The TUI never recorded the oldest buffered input: Omnigent persists it as the user message followed by an
+        `error` item `native_prompt_not_recorded` (server/routes/_sessions/orchestration.py:3080-3093, 3559-3626)."""
+        entry = self.buffers[session_id].pop(0)
+        self._drain(session_id, entry["pending_id"])
+        session = self.sessions[session_id]
+        session["items"] = [
+            *session.get("items", []),
+            {"id": "item_" + uuid.uuid4().hex, "type": "message", "role": "user", "content": entry["content"]},
+            {"id": "item_" + uuid.uuid4().hex, "type": "error", "source": "execution", "code": "native_prompt_not_recorded",
+             "message": "Claude Code never recorded this message in its transcript before accepting a later one, so it was not delivered."},
+        ]
 
     def _mirror(self, session_id: str, content: list, item_id: str | None = None) -> str:
         # A native mirror keeps the forwarder's source-derived id, not the client stable id
-        # (server/routes/_sessions/orchestration.py:3030-3047, 3117-3121).
+        # (server/routes/_sessions/orchestration.py:3030-3047, 3117-3121). Its busy edge clears a sticky `failed`.
         item = {"id": item_id or "item_" + uuid.uuid4().hex, "type": "message", "role": "user", "content": content}
         session = self.sessions[session_id]
         session["items"] = [*session.get("items", []), item]
         session["status"], session["active_response_id"] = "running", session.get("active_response_id") or "resp_claude_" + uuid.uuid4().hex
-        session["updated_at"] = time.time()
+        session["last_task_error"] = None
+        session["updated_at"] = int(time.time())
         return item["id"]
 
     def finish_interrupt(self, session_id: str) -> None:
@@ -218,15 +272,17 @@ class FakeOmnigent:
             self.projects.append(project)
             return 200, project
         if request.path == "/v1/sessions" and method == "POST":
+            # Creating a session on a host binds a runner to it (server/routes/sessions/routes_core.py:696-776).
             session_id = uuid.uuid4().hex
             runner_id = "runner_" + uuid.uuid4().hex
             self.runners[runner_id] = {"session_id": session_id, "online": True}
+            # Epoch seconds as integers (server/schemas.py:2164, 2400; entities/conversation.py:236).
             self.sessions[session_id] = {
-                "id": session_id, "status": "idle", "active_response_id": None, "runner_id": runner_id, "runner_online": True,
-                "harness": "claude-native", "archived": False, "labels": {}, "created_at": time.time(), "updated_at": time.time(),
-                "items": [], "pending_elicitations": [], "pending_inputs": [], **request.json,
+                "id": session_id, "status": "idle", "active_response_id": None, "last_task_error": None, "runner_id": runner_id,
+                "runner_online": True, "harness": "claude-native", "archived": False, "labels": {}, "created_at": int(time.time()),
+                "updated_at": int(time.time()), "items": [], "pending_elicitations": [], **request.json,
             }
-            return 201, self.sessions[session_id]
+            return 201, self.snapshot(session_id)
         if request.path == "/v1/sessions" and method == "GET":
             return self.list_sessions(request)
         if parts[:2] == ["v1", "sessions"] and len(parts) >= 3:
@@ -236,15 +292,15 @@ class FakeOmnigent:
             rest = parts[3:]
             if not rest and method == "GET":
                 # include_items=false gives `items: []` (server/routes/sessions/routes_core.py:1584, 1598).
-                items = session.get("items", [])[-100:] if request.query.get("include_items", ["true"])[0] == "true" else []
-                return 200, {**session, "items": items, "pending_inputs": snapshot_inputs(session)}  # like Omnigent: the latest 100 items
+                return 200, self.snapshot(parts[2], include_items=request.query.get("include_items", ["true"])[0] == "true")
             if not rest and method == "PATCH":
-                session.update(request.json)
-                return 200, session
+                return self.patch(parts[2], request.json)
             if rest == ["items"]:
                 return page(request, session.get("items", []), default_limit=100, default_order="asc")  # routes_items.py:61-115
             if rest == ["events"] and request.json.get("type") == "interrupt":
                 return self.interrupt(parts[2])
+            if rest == ["events"] and request.json.get("type") == "retry_session":
+                return self.retry_session(parts[2])
             if rest == ["events"]:
                 return self.post_message(parts[2], request.json)
             if rest[:1] == ["elicitations"] and rest[2:] == ["resolve"]:
@@ -255,24 +311,63 @@ class FakeOmnigent:
             if rest == ["resources", "terminals"]:
                 return 200, {"object": "list", "data": [{"id": "terminal_claude_main", "object": "session.resource", "type": "terminal"}]}
         if parts[:2] == ["v1", "hosts"] and parts[3:] == ["runners"]:
-            runner_id = "runner_" + uuid.uuid4().hex
-            session_id = request.json.get("session_id")
-            self.runners[runner_id] = {"session_id": session_id, "online": self.runners_come_online}
-            if session_id in self.sessions and self.runners_come_online:
-                self.sessions[session_id] |= {"runner_id": runner_id, "runner_online": True}
-            return 200, {"runner_id": runner_id, "status": "launching"}
+            return self.launch(request.json.get("session_id"))
         if parts[:2] == ["v1", "runners"] and parts[3:] == ["status"]:
             # `online` iff a tunnel is registered for the runner; unknown runners are offline (server/routes/runner_tunnel.py:295-326).
             return 200, {"runner_id": parts[2], "online": self.runners.get(parts[2], {}).get("online", False)}
         return not_found()
+
+    def snapshot(self, session_id: str, *, include_items: bool = True) -> dict:
+        session = self.sessions[session_id]
+        items = session.get("items", [])[-100:] if include_items else []  # like Omnigent: the latest 100 items
+        return {**session, "items": items, "pending_inputs": self.snapshot_inputs(session_id)}
+
+    def patch(self, session_id: str, body: dict) -> tuple[int, object]:
+        """Labels are upserted into the existing ones (server/routes/sessions/routes_core.py:2842, 3459;
+        stores/conversation_store/sqlalchemy_store.py:1508-1522); `runner_id: ""` unbinds the runner (routes_core.py:2957-2965)."""
+        session = self.sessions[session_id]
+        body = dict(body)
+        if "labels" in body:
+            session["labels"] = {**session.get("labels", {}), **body.pop("labels")}
+        if body.pop("runner_id", None) == "":
+            self.runners.get(session.get("runner_id"), {})["online"] = False
+            session["runner_id"], session["runner_online"] = None, False
+        session.update(body)
+        return 200, self.snapshot(session_id)
+
+    def launch(self, session_id: str | None) -> tuple[int, object]:
+        """`POST /v1/hosts/{hid}/runners`: refused while the session has a runner bound (server/routes/hosts.py:1041-1045, 1090-1094)."""
+        session = self.sessions.get(session_id)
+        if session is None:
+            return 404, {"detail": "session not found"}
+        if session.get("runner_id") is not None:
+            return 400, {"detail": "session already has a runner bound"}
+        return 200, {"runner_id": self._bind_runner(session_id), "status": "launching"}
+
+    def _bind_runner(self, session_id: str) -> str:
+        runner_id = "runner_" + uuid.uuid4().hex
+        self.runners[runner_id] = {"session_id": session_id, "online": self.runners_come_online}
+        self.sessions[session_id] |= {"runner_id": runner_id, "runner_online": self.runners_come_online}
+        return runner_id
+
+    def retry_session(self, session_id: str) -> tuple[int, object]:
+        """`retry_session`: reconnects or relaunches the session's runner, no transcript input
+        (server/routes/sessions/routes_events.py:593-693; 503 `runner_unavailable`, omnigent/errors.py:289)."""
+        session = self.sessions[session_id]
+        if self.runners.get(session.get("runner_id"), {}).get("online"):
+            return 200, {"queued": False, "recovered": False, "recovery": "already_connected"}
+        if not self.runners_come_online:
+            return 503, {"error": {"code": "runner_unavailable", "message": "No runner is available to recover this session."}}
+        self._bind_runner(session_id)
+        return 200, {"queued": False, "recovered": True, "recovery": "runner_relaunched"}
 
     def list_sessions(self, request: Recorded) -> tuple[int, object]:
         """`GET /v1/sessions`: newest first by default, archived hidden unless asked, filtered by agent; no label filter
         (server/routes/sessions/routes_core.py:1725-1743; stores/conversation_store/__init__.py:825-850)."""
         query = {k: v[0] for k, v in request.query.items()}
         rows = [
-            {k: v for k, v in s.items() if k != "items"} | {"pending_inputs": snapshot_inputs(s)}
-            for s in self.sessions.values()
+            {k: v for k, v in self.snapshot(sid).items() if k != "items"}
+            for sid, s in self.sessions.items()
             if query.get("include_archived", "false") == "true" or not s.get("archived")
             if query.get("agent_id") in (None, s.get("agent_id"))
         ]
@@ -288,28 +383,34 @@ class FakeOmnigent:
             if stable_id is not None and any(item["id"] == stable_id for item in session.get("items", [])):
                 return 200, {"queued": True, "item_id": stable_id}
             return 200, {"queued": True, "item_id": self._mirror(session_id, content, stable_id)}
-        # claude-native: a retry is absorbed only while the first send is still queued (orchestration.py:7983-7997);
-        # otherwise it is recorded as a pending input (orchestration.py:8010-8019) and acked with its pending id
+        # claude-native: a resend is absorbed, never forwarded, while the index still has the first send, also one
+        # cancelled by an interrupt (orchestration.py:7983-7997; runtime/pending_inputs.py:447-466). Otherwise it is
+        # recorded (orchestration.py:8010-8019), forwarded to the runner and acked with its pending id
         # (server/routes/sessions/routes_events.py:3385-3396).
-        for entry in session["pending_inputs"]:
-            if stable_id is not None and entry.get("stable_id") == stable_id:
+        for entry in self._index(session_id):
+            if stable_id is not None and entry["stable_id"] == stable_id:
                 return 200, {"queued": True, "pending_id": entry["pending_id"]}
-        entry = {"pending_id": make_pending_id(session_id, stable_id), "content": content, "stable_id": stable_id}
+        entry = {"pending_id": make_pending_id(session_id, stable_id), "content": content, "stable_id": stable_id, "at": self.now(), "interrupted": False}
         if session_id in self.hold_inputs:
-            session["pending_inputs"] = [*session["pending_inputs"], entry]
+            self.inputs.setdefault(session_id, []).append(entry)
+            self.buffers.setdefault(session_id, []).append({"pending_id": entry["pending_id"], "content": content})
         else:
             self._mirror(session_id, content)
         return 200, {"queued": True, "pending_id": entry["pending_id"]}
 
     def interrupt(self, session_id: str) -> tuple[int, object, object]:
         """Acked `{"queued": false}` whatever happens; `session.interrupted` is published before the runner is reached.
-        A delivered interrupt drops the queued inputs; the status changes only on the later runner edge
-        (server/routes/sessions/routes_events.py:1720-1765; runner/app.py:4274-4282)."""
+        Delivered, it makes the runner drop its buffered messages (runner/app.py:4274-4282) and flags the queued index
+        entries as interrupted: hidden from the snapshot, yet still absorbing a same-stable_id resend until the TTL
+        (runtime/pending_inputs.py:713-735). The status changes only on the later runner edge
+        (server/routes/sessions/routes_events.py:1720-1765)."""
         session = self.sessions[session_id]
-        self._emit(session_id, "session.interrupted", {"requested_at": time.time()})
+        self._emit(session_id, "session.interrupted", {"requested_at": int(time.time())})
         delivered = session.get("runner_online") is not False
         if delivered:
-            session["pending_inputs"] = []
+            self.buffers.pop(session_id, None)
+            for entry in self._index(session_id):
+                entry["interrupted"] = True
         settle = (lambda: self.finish_interrupt(session_id)) if delivered and self.interrupt_settles and session["status"] != "idle" else None
         return 200, {"queued": False}, settle
 

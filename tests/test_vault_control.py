@@ -88,17 +88,21 @@ def test_plan_document_control_fields_and_blocked_attention_round_trip_and_stay_
     plan.write_plan(question=None)
     assert (plan.read_plan().attention, plan.read_plan().blocked_reason) == ("blocked", reason)
 
+    plan.write_plan(question={"session_id": "plan-session", "elicitation_id": "e9", "params": {"message": "Which DB?"}})
     view = agent_view(plan.plan_path)
-    assert not set(frontmatter_of(view)) & set(NEW_FIELDS) and reason not in view
+    assert not set(frontmatter_of(view)) & {*NEW_FIELDS, "attention", "question"}
+    for leaked in (reason, "blocked", "Which DB?", "e9"):
+        assert leaked not in view
     assert "blocked_reason" not in planner_message(Project(project.name, project.path), plan, project.path)
 
 
 def test_spec_document_control_fields_round_trip_and_stay_hidden(project):
     plan = PlanVault.at(project.path, 3, "spec", project.name)
     plan.create(session_id="spec-session")
-    written = plan.write_spec(body=SPEC_BODY, gen=2, owed=[EFFECTS[0]], held_answers=HELD)
-    assert plan.read_spec() == written and (written.gen, written.owed, written.held_answers) == (2, [EFFECTS[0]], HELD)
-    assert not set(frontmatter_of(agent_view(plan.spec_path))) & HIDDEN_FROM_AGENTS
+    written = plan.write_spec(body=SPEC_BODY, gen=4, owed=[EFFECTS[0]], held_answers=HELD, question={"session_id": "s", "elicitation_id": "e1", "params": {}})
+    assert plan.read_spec() == written and (written.gen, written.owed, written.held_answers) == (4, [EFFECTS[0]], HELD)
+    assert frontmatter(plan.spec_path)["attention"] == "question"
+    assert not set(frontmatter_of(agent_view(plan.spec_path))) & (HIDDEN_FROM_AGENTS | {"attention", "question"})
 
 
 def test_files_written_before_the_control_fields_still_read_with_defaults(plan):
@@ -122,7 +126,7 @@ def test_settling_an_owed_effect_is_a_compare_and_set_on_its_marker(plan):
 def test_settling_a_document_effect_works_once_frozen(plan, project):
     other = PlanVault.at(project.path, 4, "doc", project.name)
     other.create()
-    other.write_spec(body=SPEC_BODY, owed=[EFFECTS[0], EFFECTS[1]])
+    other.write_spec(body=SPEC_BODY, gen=4, owed=[EFFECTS[0], EFFECTS[1]])
     other.write_spec(status="approved")
     assert other.settle_effect("SPEC", "commit-2b9e") is True
     assert other.read_spec().owed == [EFFECTS[0]]
@@ -136,12 +140,17 @@ def test_settling_a_document_effect_works_once_frozen(plan, project):
         (lambda card: setattr(card, "owed", [EFFECTS[0], replace(EFFECTS[1], id="email-7c1d")]), "duplicate owed effect ids"),
         (lambda card: setattr(card, "owed", [replace(EFFECTS[0], type="sms")]), "invalid owed effect type"),
         (lambda card: setattr(card, "owed", [replace(EFFECTS[0], id="")]), "invalid owed effect"),
+        (lambda card: setattr(card, "owed", [replace(EFFECTS[0], gen=True)]), "invalid owed effect"),
+        (lambda card: setattr(card, "owed", [replace(EFFECTS[0], gen=5)]), "newer than the file's gen 4"),
+        (lambda card: setattr(card, "owed", [replace(EFFECTS[3], id="msg-1")]), "invalid owed message id"),
+        (lambda card: setattr(card, "owed", [replace(EFFECTS[3], id=STABLE_ID.upper())]), "invalid owed message id"),
+        (lambda card: setattr(card, "gen", True), "invalid gen"),
         (lambda card: setattr(card, "held_answers", [replace(HELD[0], action="maybe")]), "invalid held answer action"),
         (lambda card: setattr(card, "held_answers", [replace(HELD[0], elicitation_id="")]), "invalid held answer"),
     ],
 )
 def test_invalid_control_fields_are_rejected_without_changes(plan, mutate, message):
-    plan.update_card("CARD-01", lambda card: setattr(card, "gen", 3))
+    plan.update_card("CARD-01", lambda card: setattr(card, "gen", 4))
     before = plan.card_path("CARD-01").read_bytes()
     with pytest.raises(VaultError, match=message):
         plan.update_card("CARD-01", mutate)

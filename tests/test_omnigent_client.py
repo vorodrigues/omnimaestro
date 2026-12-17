@@ -283,11 +283,13 @@ def test_terminals(fake, tmp_path):
 
 
 def test_relaunch_runner(fake, tmp_path):
-    launched = call(fake, lambda c: c.launch_runner(HOST_ID, "s1", tmp_path))
+    session_id = new_session(fake, tmp_path)
+    call(fake, lambda c: c.clear_runner(session_id))  # Omnigent refuses a launch while a runner is bound
+    launched = call(fake, lambda c: c.launch_runner(HOST_ID, session_id, tmp_path))
     assert launched["status"] == "launching"
-    assert fake.calls("POST", f"/v1/hosts/{HOST_ID}/runners")[0].json == {"session_id": "s1", "workspace": str(tmp_path.resolve())}
+    assert fake.calls("POST", f"/v1/hosts/{HOST_ID}/runners")[0].json == {"session_id": session_id, "workspace": str(tmp_path.resolve())}
     assert call(fake, lambda c: c.runner_status(launched["runner_id"]))["online"] is True
     fake.script("POST", f"/v1/hosts/{HOST_ID}/runners", 409, {"error": {"code": "conflict", "message": "host offline"}})
     with pytest.raises(OmnigentAPIError) as error:
-        call(fake, lambda c: c.launch_runner(HOST_ID, "s1", tmp_path))
+        call(fake, lambda c: c.launch_runner(HOST_ID, session_id, tmp_path))
     assert error.value.status == 409
