@@ -1,22 +1,20 @@
 """The user actions of the UI API against the reconciliation engine and the fake Omnigent: each has the effect of the
-engine test it mirrors (tests/test_core.py) and returns before anything reaches an agent."""
+engine test it mirrors (tests/test_core.py, tests/test_core_cards.py) and returns before anything reaches an agent."""
 
 import asyncio
 import subprocess
 from contextlib import asynccontextmanager
 
 import httpx2
-import pytest
 
 from omnimaestro.core.model import DeliverAnswer, PrepareMessage, SendMessage, StartSession
-from omnimaestro.vault import LogEntry
 from plan_samples import VALID_PLAN
 from test_core import (  # noqa: F401 (fixtures)
     ANSWER, DESCRIPTION, PROJECT, QUESTION, SPEC_BODY, TITLE, briefed, fake, kinds, mcp, messages, out, project, running, settled, smtp_args, until,
 )
+from test_core_cards import assigned, generate, ready
 
 AGENT_EFFECTS = (StartSession, PrepareMessage, SendMessage, DeliverAnswer)
-NEEDS_PHASE_9 = pytest.mark.skip(reason="needs Phase 9")
 
 
 def card(name: str, number: int = 1, project: str = PROJECT) -> str:
@@ -58,6 +56,18 @@ async def to_spec_review(app, http, gate):
     return vault, specifier
 
 
+async def to_executing(app, fake, http, gate):
+    """Through the API: SPEC and PLAN approved (each agent ends its turn); returns (vault, CARD-01 generator)."""
+    vault, specifier = await to_spec_review(app, http, gate)
+    fake.reply(specifier, "SPEC submitted.")
+    assert (await http.post(card("SPEC") + "/approve", json={"expected_updated_at": vault.read_spec().updated_at})).status_code == 200
+    planner = await briefed(vault, "PLAN")
+    assert (await mcp(app, planner, "plan_submit", VALID_PLAN))["isError"] is False
+    fake.reply(planner, "PLAN submitted.")
+    assert (await http.post(card("PLAN") + "/approve", json={"expected_updated_at": vault.read_plan().updated_at})).status_code == 200
+    return vault, await assigned(app, vault, "CARD-01")
+
+
 def test_create_plan_and_both_approvals_have_the_engine_effects_and_return_before_any_agent_is_reached(project, fake, smtp_sink):
     async def scenario():
         async with running(project.parent, fake, *smtp_args(smtp_sink)) as app, api(app) as http:
@@ -87,16 +97,22 @@ def test_create_plan_and_both_approvals_have_the_engine_effects_and_return_befor
             assert (await mcp(app, planner, "plan_submit", VALID_PLAN))["isError"] is False
             plan_item = await item(http, "PLAN")
             assert (plan_item["status"], plan_item["highlight"]) == ("under_review", True)
+            gate.clear()
             approved = await http.post(card("PLAN") + "/approve", json={"expected_updated_at": plan_item["updated_at"], "edits": ""})
             assert approved.status_code == 200 and approved.json()["status"] == "approved"
+            await until(lambda: vault.read_card("CARD-01").column == "executing")  # CARD-01 has no dependency: dispatched at once
             board = (await http.get("/api/board")).json()
             [row] = board["projects"][0]["plans"]
             assert [(i["id"], i["column"]) for i in row["items"]] == [
-                ("SPEC", "specification"), ("PLAN", "planning"), ("CARD-01", "backlog"), ("CARD-02", "backlog"), ("CARD-03", "backlog"),
+                ("SPEC", "specification"), ("PLAN", "planning"), ("CARD-01", "executing"), ("CARD-02", "backlog"), ("CARD-03", "backlog"),
             ]
+            await asyncio.sleep(0.3)
+            assert len(fake.calls("POST", "/v1/sessions")) == 2  # returned before the CARD-01 generator session exists
+            gate.set()
+            await until(lambda: vault.read_card("CARD-01").generator_session_id is not None)
             await settled(vault, "SPEC")
             await settled(vault, "PLAN")
-            assert kinds(app) == [
+            assert [e.kind for e in app.state.published if e.card in (None, "SPEC", "PLAN")] == [
                 "plan_created", "session_started", "spec_submitted", "spec_approved", "session_started", "plan_submitted", "plan_approved",
             ]
 
@@ -222,17 +238,22 @@ def test_chat_goes_to_the_current_session_of_each_card_and_returns_before_the_ag
             fake.consume(specifier)
             assert (await http.post(card("SPEC") + "/chat", json={"text": "  "})).status_code == 409
 
+            fake.reply(specifier, "SPEC submitted.")
             await http.post(card("SPEC") + "/approve", json={"expected_updated_at": vault.read_spec().updated_at})
             planner = await briefed(vault, "PLAN")
             await mcp(app, planner, "plan_submit", VALID_PLAN)
+            fake.reply(planner, "PLAN submitted.")
             await http.post(card("PLAN") + "/approve", json={"expected_updated_at": vault.read_plan().updated_at})
-            assert (await http.post(card("CARD-02") + "/chat", json={"text": "hi"})).status_code == 409  # no session yet
+            assert (await http.post(card("CARD-02") + "/chat", json={"text": "hi"})).status_code == 409  # waits for CARD-01: no session
             assert (await http.post(card("CARD-09") + "/chat", json={"text": "hi"})).status_code == 404
-            fake.sessions.update({sid: {"id": sid, "items": [], "harness": "other"} for sid in ("gen-2", "eval-1")})
-            vault.update_card("CARD-02", lambda c: [setattr(c, "column", "reviewing"), setattr(c, "generator_session_id", "gen-2"),
-                                                    setattr(c, "evaluator_session_ids", ["eval-1"])])
-            sent = await http.post(card("CARD-02") + "/chat", json={"text": "to the evaluator"})
-            assert sent.json() == {"session_id": "eval-1"} and messages(fake, "eval-1") == ["to the evaluator"]
+            generator = await assigned(app, vault, "CARD-01")
+            sent = await http.post(card("CARD-01") + "/chat", json={"text": "to the generator"})
+            assert sent.json() == {"session_id": generator} and messages(fake, generator)[-1] == "to the generator"
+            await generate(app, fake, vault, "CARD-01")
+            evaluator = await assigned(app, vault, "CARD-01", "evaluator")
+            assert (await item(http, "CARD-01"))["session_id"] == evaluator  # in Reviewing, the chat goes to the evaluator
+            sent = await http.post(card("CARD-01") + "/chat", json={"text": "to the evaluator"})
+            assert sent.json() == {"session_id": evaluator} and messages(fake, evaluator)[-1] == "to the evaluator"
             assert (await http.post(card("PLAN") + "/chat", json={"text": "to the planner"})).json() == {"session_id": planner}
 
     asyncio.run(scenario())
@@ -269,54 +290,63 @@ def test_a_project_is_created_or_cloned_and_never_without_a_remote(project, fake
     asyncio.run(scenario())
 
 
-@NEEDS_PHASE_9
 def test_retry_resets_the_iterations_and_returns_a_blocked_card_to_executing(project, fake):
     async def scenario():
         async with running(project.parent, fake) as app, api(app) as http:
             gate = gate_agents(app.state.engine)
-            vault, specifier = await to_spec_review(app, http, gate)
-            await http.post(card("SPEC") + "/approve", json={"expected_updated_at": vault.read_spec().updated_at})
-            planner = await briefed(vault, "PLAN")
-            await mcp(app, planner, "plan_submit", VALID_PLAN)
-            await http.post(card("PLAN") + "/approve", json={"expected_updated_at": vault.read_plan().updated_at})
-            await until(lambda: vault.read_card("CARD-01").generator_session_id is not None)
-            vault.update_card("CARD-01", lambda c: [setattr(c, "attention", "blocked"), setattr(c, "iteration", 3),
-                                                    c.log.append(LogEntry(3, "blocked", "3 iterations without approval"))])
+            vault, generator = await to_executing(app, fake, http, gate)
+            for n in (2, 3):  # turns without the final JSON: re-prompted twice, then blocked
+                await until(lambda: ready(vault, "CARD-01", generator))
+                fake.reply(generator, "No JSON this time.")
+                await until(lambda: len(messages(fake, generator)) == n)
+            await until(lambda: ready(vault, "CARD-01", generator))
+            fake.reply(generator, "Still no JSON.")
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
             blocked = await item(http, "CARD-01")
-            assert (blocked["highlight"], blocked["blocked_reason"]) == (True, "3 iterations without approval")
+            assert (blocked["highlight"], blocked["blocked_reason"]) == (True, vault.read_card("CARD-01").log[-1].text)
+            assert "final JSON" in blocked["blocked_reason"]
+
+            sent = len(messages(fake, generator))
             gate.clear()
-            retried = await http.post(card("CARD-01") + "/retry", json={})
+            retried = await http.post(card("CARD-01") + "/retry", json={"instructions": "Answer with the JSON."})
             assert retried.status_code == 200, retried.text
-            assert (retried.json()["iteration"], retried.json()["attention"], retried.json()["highlight"]) == (0, "none", False)
+            view = retried.json()
+            assert (view["iteration"], view["column"], view["attention"], view["highlight"], view["blocked_reason"]) == (0, "executing", "none", False, None)
+            await asyncio.sleep(0.3)
+            assert len(messages(fake, generator)) == sent  # returned before the retry message is delivered
             gate.set()
-            await until(lambda: vault.read_card("CARD-01").column == "executing")
-            assert (await http.post(card("CARD-01") + "/retry", json={})).status_code == 409  # not blocked any more
+            await until(lambda: len(messages(fake, generator)) == sent + 1)
+            assert "Answer with the JSON." in messages(fake, generator)[-1]
+            assert "card_retried" in kinds(app)
+            refused = await http.post(card("CARD-01") + "/retry", json={})
+            assert refused.status_code == 409 and "not blocked" in refused.json()["detail"]
+            assert (await http.post(card("SPEC") + "/retry")).status_code == 409
 
     asyncio.run(scenario())
 
 
-@NEEDS_PHASE_9
 def test_an_answer_to_a_card_question_is_held_then_delivered_to_its_generator(project, fake):
     async def scenario():
         async with running(project.parent, fake) as app, api(app) as http:
             gate = gate_agents(app.state.engine)
-            vault, specifier = await to_spec_review(app, http, gate)
-            await http.post(card("SPEC") + "/approve", json={"expected_updated_at": vault.read_spec().updated_at})
-            planner = await briefed(vault, "PLAN")
-            await mcp(app, planner, "plan_submit", VALID_PLAN)
-            await http.post(card("PLAN") + "/approve", json={"expected_updated_at": vault.read_plan().updated_at})
-            await until(lambda: vault.read_card("CARD-01").generator_session_id is not None)
-            generator = vault.read_card("CARD-01").generator_session_id
+            vault, generator = await to_executing(app, fake, http, gate)
             fake.sessions[generator]["pending_elicitations"].append(QUESTION)
             await until(lambda: vault.read_card("CARD-01").attention == "question")
+            asked = await item(http, "CARD-01")
+            assert (asked["highlight"], asked["questions"]) == (True, [{"session_id": generator, **QUESTION}])
+
             gate.clear()
             answered = await http.post(card("CARD-01") + "/answer", json={"content": ANSWER})
             assert answered.status_code == 200, answered.text
-            assert (answered.json()["attention"], answered.json()["highlight"]) == ("none", False)
+            view = answered.json()
+            assert (view["attention"], view["highlight"], view["questions"], view["awaiting_slot"]) == ("none", False, [], True)
             resolve = f"/v1/sessions/{generator}/elicitations/{QUESTION['elicitation_id']}/resolve"
-            assert not fake.calls("POST", resolve)
+            await asyncio.sleep(0.3)
+            assert not fake.calls("POST", resolve)  # returned before the delivery
             gate.set()
             await until(lambda: fake.calls("POST", resolve))
-            assert fake.calls("POST", resolve)[0].json == {"action": "accept", "content": ANSWER}
+            assert [r.json for r in fake.calls("POST", resolve)] == [{"action": "accept", "content": ANSWER}]
+            await until(lambda: not vault.read_card("CARD-01").held_answers)
+            assert (await item(http, "CARD-01"))["awaiting_slot"] is False
 
     asyncio.run(scenario())

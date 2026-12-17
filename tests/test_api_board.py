@@ -123,7 +123,7 @@ def test_the_board_shows_review_highlights_blocked_plans_questions_held_answers_
         Card("CARD-01", "Question", column="executing", attention="question", question=QUESTION, updated_at=ago(minutes=1), generator_session_id="gen-1"),
         Card("CARD-02", "Retried", column="backlog", awaiting_slot=True, updated_at=ago(minutes=1)),
         Card("CARD-03", "Blocked", column="reviewing", attention="blocked", iteration=3, updated_at=ago(minutes=1), generator_session_id="gen-3",
-             evaluator_session_ids=["eval-1"], review_start=0,
+             evaluator_session_ids=["eval-1"], review_start=0, alerts=["The session gen-3 never stopped; it was orphaned."],
              log=[LogEntry(3, "evaluator", "C1 failed", "rejected"), LogEntry(3, "blocked", "3 iterations without approval")]),
     ])
     (vault.cards_dir / "CARD-04-broken.md").write_text("---\nid: CARD-04\ncolumn: sideways\n---\n# CARD-04: Broken\n")
@@ -149,6 +149,7 @@ def test_the_board_shows_review_highlights_blocked_plans_questions_held_answers_
     blocked = cards["CARD-03"]
     assert (blocked["attention"], blocked["blocked_reason"], blocked["iteration"], blocked["column"]) == ("blocked", "3 iterations without approval", 3, "reviewing")
     assert (blocked["session_id"], blocked["role"], blocked["session_ids"]) == ("eval-1", "evaluator", ["gen-3", "eval-1"])
+    assert (blocked["alerts"], cards["CARD-01"]["alerts"], cards["SPEC"]["alerts"]) == (["The session gen-3 never stopped; it was orphaned."], [], [])
     assert [e["path"] for e in data["errors"]] == [str(vault.cards_dir / "CARD-04-broken.md")]
     assert data["agents"] == {"in_use": None, "max": 8}  # no engine in this app
 

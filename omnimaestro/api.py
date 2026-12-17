@@ -113,7 +113,7 @@ def _item(state, project: str, number: int, label: str, item: Document | Card, c
     session, role = current_session(label, item)
     if isinstance(item, Document):
         column, blocked = ("specification" if label == "SPEC" else "planning"), item.blocked_reason
-        extra = {"kind": label.lower(), "title": label, "status": item.status, "session_ids": [s for s in [item.session_id] if s]}
+        extra = {"kind": label.lower(), "title": label, "status": item.status, "session_ids": [s for s in [item.session_id] if s], "alerts": []}
         highlight, awaiting = item.attention != "none" or item.status == "under_review", bool(item.held_answers)
     else:
         column = item.column
@@ -122,6 +122,7 @@ def _item(state, project: str, number: int, label: str, item: Document | Card, c
             "kind": "card", "title": item.title, "status": None, "depends_on": item.depends_on, "iteration": item.iteration, "branch": item.branch,
             "session_ids": [s for s in [item.generator_session_id, *item.evaluator_session_ids] if s],
             "generator_session_id": item.generator_session_id, "evaluator_session_ids": item.evaluator_session_ids,
+            "alerts": item.alerts,  # e.g. an orphaned session
         }
         highlight, awaiting = item.attention != "none", item.awaiting_slot or bool(item.held_answers)
     return {
