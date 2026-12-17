@@ -8,6 +8,7 @@ dependencies = [
     "httpx2>=2.18.1",
     "pyyaml>=6.0.4",
     "uvicorn>=0.30",
+    "websockets>=13",
 ]
 
 [project.scripts]

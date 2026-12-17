@@ -18,7 +18,13 @@ class Registry:
         self.projects = {project.name: project for project in projects}
         self.index = index
         self.versioning = versioning
+        self.worktrees_root = worktrees_root
         self.gits = {project.name: ProjectGit(project.path, worktrees_root, versioning=versioning) for project in projects}
+
+    def add_project(self, project: Project) -> None:
+        """A Project created or cloned while the app runs."""
+        self.gits[project.name] = ProjectGit(project.path, self.worktrees_root, versioning=self.versioning)
+        self.projects[project.name] = project
 
     def plan_dirs(self, project: str) -> list[Path]:
         """Authoritative directory of each Plan of `project`: its Plan worktree when versioned, else the main checkout."""

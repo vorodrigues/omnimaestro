@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from omnimaestro.api import api_router
 from omnimaestro.config import Config
 from omnimaestro.core import Engine
 from omnimaestro.events import EventBus
@@ -63,6 +64,8 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
     @app.get("/api/projects")
     def list_projects() -> list[dict]:
         return [{"name": p.name} for p in app.state.projects]
+
+    app.include_router(api_router())
 
     # Mounted last so the API routes take precedence.
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
