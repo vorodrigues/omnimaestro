@@ -988,7 +988,7 @@ def test_a_crash_between_the_done_write_and_its_effects_is_completed_at_restart_
     assert card_emails(smtp_sink) == [] and "PLAN-001: CARD-01 done" not in commits(project)
 
     async def restart():
-        async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
+        async with running(project.parent, fake, *smtp_args(smtp_sink)):
             await until(lambda: card_emails(smtp_sink) == [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 done: A"])
             await until(lambda: "PLAN-001: CARD-01 done" in commits(project))
             # Its dependency is Done (B may already have started before the crash: the owed effects never hold the dispatch).

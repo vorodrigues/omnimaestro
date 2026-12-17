@@ -129,12 +129,15 @@ class FakeOmnigent:
                 return not_found()
             rest = parts[3:]
             if not rest and method == "GET":
-                return 200, session
+                return 200, {**session, "items": session.get("items", [])[-100:]}  # like Omnigent: the latest 100 items
             if not rest and method == "PATCH":
                 session.update(request.json)
                 return 200, session
             if rest == ["items"]:
-                return 200, {"object": "list", "data": session.get("items", []), "has_more": False}
+                items = session.get("items", [])
+                items = items if request.query.get("order", ["asc"])[0] == "asc" else items[::-1]
+                limit = int(request.query.get("limit", ["100"])[0])
+                return 200, {"object": "list", "data": items[:limit], "has_more": len(items) > limit}
             if rest == ["events"] and request.json.get("type") == "interrupt":
                 session["status"] = "idle"
                 return 200, {"queued": False}

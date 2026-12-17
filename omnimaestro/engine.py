@@ -39,6 +39,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -47,7 +48,7 @@ from pathlib import Path
 
 from omnimaestro import agents
 from omnimaestro.agent_context import (
-    ENGINE_HEADER, REPROMPT_HEADER, evaluator_message, generator_message, planner_message, planner_reprompt_message, rebase_message,
+    ENGINE_HEADER, evaluator_message, generator_message, planner_message, planner_reprompt_message, rebase_message,
     rejection_message, reprompt_message, retry_message, specifier_message,
 )
 from omnimaestro.agents import OmnigentSetup
@@ -151,13 +152,13 @@ class TurnEnd:
     key: str  # the agent message that ends the turn
     text: str  # the latest valid final message since the engine's last message, else the turn's last agent text
     awaited: bool  # the last user message is the engine's (not a user chat)
-    reprompts: int  # re-prompts sent since the engine's last other message
 
 
 def _turn_end(snapshot: dict, problem: Callable[[str | None], str | None]) -> TurnEnd | None:
     """The turn that just ended: idle, nothing queued, and the agent spoke last.
 
-    Omnigent snapshots hold the latest 100 items; when the engine's last message is older, the whole window counts.
+    Omnigent snapshots hold the latest 100 items; when the engine's last message is older, the whole window comes
+    after it and counts. The re-prompt count is kept in the vault, never inferred from this window.
     """
     if snapshot.get("status") != "idle" or snapshot.get("pending_inputs"):
         return None
@@ -169,13 +170,8 @@ def _turn_end(snapshot: dict, problem: Callable[[str | None], str | None]) -> Tu
     since = messages[ours[-1] + 1 :] if ours else messages
     texts = [text for item in since if item.get("role") == "assistant" and (text := last_assistant_text([item])) is not None]
     valid = [text for text in texts if problem(text) is None]
-    reprompts = 0
-    for n in reversed(ours):
-        if not _user_text(messages[n]).startswith(REPROMPT_HEADER):
-            break
-        reprompts += 1
     awaited = not users or users[-1] in ours
-    return TurnEnd(messages[-1].get("id") or str(len(messages)), valid[-1] if valid else (texts[-1] if texts else ""), awaited, reprompts)
+    return TurnEnd(messages[-1].get("id") or str(len(messages)), valid[-1] if valid else (texts[-1] if texts else ""), awaited)
 
 
 def _pr_body(vault: PlanVault, spec: Document, cards: list[Card]) -> str:
@@ -187,9 +183,11 @@ def _pr_body(vault: PlanVault, spec: Document, cards: list[Card]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _briefed(snapshot: dict) -> bool:
-    """The session got its first message: it has a message item or a queued input."""
-    return bool(snapshot.get("pending_inputs")) or any(isinstance(item, dict) and item.get("type") == "message" for item in snapshot.get("items") or [])
+SNAPSHOT_ITEMS = 100  # Omnigent's snapshot holds the latest 100 items
+
+
+def _messages_in(items) -> bool:
+    return any(isinstance(item, dict) and item.get("type") == "message" for item in items or [])
 
 
 def _running_session(card: Card) -> str | None:
@@ -200,6 +198,21 @@ def _running_session(card: Card) -> str | None:
 def _verdict_recorded(card: Card) -> bool:
     """The current review is over: its evaluator verdict is the latest entry of the iteration log."""
     return bool(card.log) and card.log[-1].kind == "evaluator"
+
+
+def _delivered(session: str, text: str | None, card: Card) -> None:
+    """After a successful send: the session is recorded as briefed, the delivered instructions are cleared (only if
+    still the same), and the re-prompt count starts again."""
+    if session not in card.briefed_sessions:
+        card.briefed_sessions.append(session)
+    if text is not None and card.pending_message == text:
+        card.pending_message = None
+    card.reprompts = 0
+
+
+def _owed(transition: str) -> str:
+    """A marker for an owed effect, unique per transition (compare-and-set never takes a newer one for it)."""
+    return f"{transition}@{secrets.token_hex(4)}"
 
 
 def _set(**fields) -> Callable[[Card], None]:
@@ -324,8 +337,8 @@ class Engine:
         """SPEC/PLAN submitted (MCP thread): deliver the owed "submitted for review" email."""
         if event.kind in ("spec_submitted", "plan_submitted"):
             label = SPEC if event.kind == "spec_submitted" else PLAN
-            job = partial(self._settle_document_job, event.project, event.plan, label)
-            self._loop.call_soon_threadsafe(self._start_once, (event.project, event.plan, label, "settle"), job)
+            job = partial(self._document_email_job, event.project, event.plan, label)
+            self._loop.call_soon_threadsafe(self._start_once, (event.project, event.plan, label, "email"), job)
 
     async def _startup(self) -> None:
         """Idempotent; the index was rebuilt from the files by the app. Every step is guarded: one broken card or
@@ -477,6 +490,17 @@ class Engine:
 
         self._spawn(run())
 
+    async def _briefed(self, session: str, snapshot: dict, recorded: bool) -> bool:
+        """The session got its first message: recorded in the vault once sent; otherwise (sessions briefed before the
+        record existed) a message or queued input in the snapshot, paging from the oldest items when the 100-item
+        window is full, so a long tool-only stretch never reads as "unbriefed"."""
+        if recorded or snapshot.get("pending_inputs") or _messages_in(snapshot.get("items")):
+            return True
+        if len(snapshot.get("items") or []) < SNAPSHOT_ITEMS:
+            return False
+        page = await self.client.list_items(session, limit=SNAPSHOT_ITEMS, order="asc")
+        return _messages_in(page.get("data"))
+
     async def _live(self, session: str, workspace: Path) -> dict | None:
         """Snapshot (with items) of the session if it exists, is not archived and has (or got, relaunched) an online
         runner; None only when it is definitely gone. Transient errors are raised (the caller checks again later)."""
@@ -536,18 +560,18 @@ class Engine:
         self._publish("plan_created", project, vault.number, SPEC, session, title=title)
         return vault
 
-    async def _brief_document_now(self, key: CardKey, *, fresh: bool = False) -> str | None:
+    async def _brief_document_now(self, key: CardKey, *, fresh: bool = False, claimed: bool | None = None) -> str | None:
         """A user request (new Plan, SPEC approval, Regenerate): one quick attempt, the full backoff in the background.
 
         A document without a session needs a new one, so a free agent slot first; without one it waits for the
         dispatcher (oldest Plan first). Messages to an existing session are not gated.
         """
-        vault = self.registry.plan_vault(key[0], key[1])
-        document = await asyncio.to_thread(_document, vault, key[2])
-        claimed = document is None or not document.session_id
-        if claimed and not await self._claim(key):
-            log.info("%s PLAN-%03d %s waits for a free agent slot", *key)
-            return None
+        if claimed is None:  # a document without a session needs a slot (`claimed` given: the caller decided)
+            document = await asyncio.to_thread(_document, self.registry.plan_vault(key[0], key[1]), key[2])
+            claimed = document is None or not document.session_id
+            if claimed and not await self._claim(key):
+                log.info("%s PLAN-%03d %s waits for a free agent slot", *key)
+                return None
         try:
             async with self._lock(key):
                 session = await self._brief_document(key, attempts=1, fresh=fresh)
@@ -613,12 +637,16 @@ class Engine:
             await asyncio.to_thread(vault.write_spec if label == SPEC else vault.write_plan, session_id=session)
             snapshot = {}
         self.watcher.watch(session)
-        text = None if _briefed(snapshot) else await asyncio.to_thread(self._document_first_message, vault, label, worktree)
+        recorded = not restarted and document is not None and document.briefed_session == session
+        briefed = await self._briefed(session, snapshot, recorded)
+        text = None if briefed else await asyncio.to_thread(self._document_first_message, vault, label, worktree)
         text = "\n".join(filter(None, [text, pending])) or None
         if text:
             await self._retrying(f"Sending to session {session}", partial(self.client.send_message, session, text), attempts=attempts)
-        if pending:
-            await asyncio.to_thread(vault.write_spec if label == SPEC else vault.write_plan, pending_message=None)
+            await asyncio.to_thread(vault.settle_document, label, session, field="briefed_session")
+            await asyncio.to_thread(vault.settle_document, label, 0, field="reprompts")
+        if pending:  # cleared only if no newer instructions came meanwhile
+            await asyncio.to_thread(vault.settle_document, label, None, field="pending_message", if_value=pending)
         if restarted and label == SPEC and not fresh:
             self._publish("specifier_restarted", project, number, SPEC, session)
         elif restarted and label == PLAN:
@@ -659,9 +687,19 @@ class Engine:
             log.warning("%s PLAN-%03d %s: checking session %s failed, checked again at the next tick: %s", project, number, label, session, error)
             return
         await self._drop_stale_questions(vault, label, snapshot, _pending_of(document))
-        if snapshot is None or not _briefed(snapshot) or document.pending_message:
+        if snapshot is None or document.pending_message or not await self._briefed(session, snapshot, document.briefed_session == session):
             log.info("%s PLAN-%03d %s: session %s is gone, never briefed or owed instructions; fixing it", project, number, label, session)
             self._start_once(key, partial(self._document_job, key))
+            return
+        await self._record_snapshot_questions(session, snapshot)
+        if label == PLAN:  # a planner turn end lost on a connected stream
+            await self._on_turn_end(session)
+
+    async def _record_snapshot_questions(self, session: str, snapshot: dict) -> None:
+        """Questions only the stream announced, recovered from the snapshot (`_on_elicitation` deduplicates)."""
+        for elicitation in snapshot.get("pending_elicitations") or []:
+            if isinstance(elicitation, dict) and elicitation.get("elicitation_id"):
+                await self._on_elicitation(session, {"elicitation_id": elicitation["elicitation_id"], "params": elicitation.get("params") or {}})
 
     async def _ensure_cards(self, project: str, number: int) -> None:
         """A Plan in execution without its cards (stopped between the PLAN approval and the card files) gets them."""
@@ -705,7 +743,7 @@ class Engine:
         try:
             document, cards = await asyncio.to_thread(freeze)
             self.watcher.unwatch(document.session_id)
-            await self._guarded(f"the {transition} commit", partial(self._settle_document, vault, card, email=False))
+            await self._guarded(f"the {transition} commit", partial(self._document_commit_job, project, number, card))
             if card == SPEC:
                 self._publish("spec_approved", project, number, SPEC, document.session_id)
                 await self._brief_document_now((project, number, PLAN))
@@ -715,33 +753,37 @@ class Engine:
             self._publish("plan_approved", project, number, PLAN, document.session_id, cards=cards)
             await self.dispatch()
 
-    async def _settle_document(self, vault: PlanVault, label: str, *, email: bool = True) -> None:
-        """What a SPEC/PLAN still owes: its "submitted for review" email (`pending_email`, cleared only once the send
-        succeeded) and its approval commit (`pending_effect`, cleared with the commit)."""
-        git = self.registry.gits[vault.project]
+    async def _document_commit_job(self, project: str, number: int, label: str) -> None:
+        """The approval commit a SPEC/PLAN still owes (`pending_effect`): the marker is compare-and-set cleared with the
+        commit (restored on failure, for the tick)."""
+        vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
         document = await asyncio.to_thread(_document, vault, label)
-        if document is None:
+        if document is None or not document.pending_effect:
             return
-        if email and document.pending_email:
-            notify = self.notifier.spec_submitted if label == SPEC else self.notifier.plan_submitted
-            if await self._sent(notify(vault.project, vault.number, document)):
-                await asyncio.to_thread(vault.settle_document, label, None, field="pending_email", if_value=document.pending_email)
-            else:
-                log.warning("%s %s: the submitted email could not be sent; the tick tries again", vault.project, vault.id)
-        if not document.pending_effect:
-            return
-        transition = document.pending_effect
+        marker = document.pending_effect
 
         def commit() -> None:
-            vault.settle_document(label)
+            vault.settle_document(label, None, if_value=marker)
             try:
-                git.commit_vault(vault, transition)
-            except GitError:
-                vault.settle_document(label, transition)  # still owed: the tick tries again
+                git.commit_vault(vault, marker)
+            except BaseException:  # also when cancelled (shutdown): still owed, the tick tries again
+                vault.settle_document(label, marker, if_value=None)
                 raise
 
-        async with self._lock((vault.project, vault.number, "PR")):  # never pushed while this commit is in flight
-            await self._git(f"The {vault.id} {transition} commit", commit)
+        async with self._lock((project, number, "PR")):  # never pushed while this commit is in flight
+            await self._git(f"The {vault.id} {marker} commit", commit)
+
+    async def _document_email_job(self, project: str, number: int, label: str) -> None:
+        """The "submitted for review" email a SPEC/PLAN still owes, retried (bounded); a newer submission's marker,
+        written meanwhile, is sent next."""
+        vault = self.registry.plan_vault(project, number)
+        while True:
+            document = await asyncio.to_thread(_document, vault, label)
+            if document is None or not document.pending_email:
+                return
+            notify = self.notifier.spec_submitted if label == SPEC else self.notifier.plan_submitted
+            await self._send_email(f"The {vault.id} {label} submitted email", partial(notify, project, number, document))
+            await asyncio.to_thread(vault.settle_document, label, None, field="pending_email", if_value=document.pending_email)
 
     async def regenerate(self, project: str, number: int, card: str, instructions: str, edits: str | None = None, *, expected_updated_at: str | None = None) -> None:
         """Save the edits and set the status back to `under_development` with `instructions` owed to the responsible
@@ -754,17 +796,37 @@ class Engine:
         vault = self.registry.plan_vault(project, number)
         edits = edits if edits and edits.strip() else None
 
-        def reopen() -> str:
+        key = (project, number, card)
+        current = await asyncio.to_thread(_document, vault, card)
+        previous = current.session_id if current else None
+        try:  # a document under review holds no slot: replacing its gone session needs one
+            gone = not previous or await self._live(previous, self.registry.gits[project].plan_worktree(number)) is None
+        except OmnigentError:
+            gone = False  # unknown: the instructions go to it, retried, and the tick replaces it if it is gone
+
+        def reopen(waits: bool) -> str:
             with VAULT_LOCK:
                 write = vault.write_spec if card == SPEC else vault.write_plan
                 document = _require_review(card, _document(vault, card), expected_updated_at)
                 write(body=edits, status="under_development", pending_message=instructions)
+                if waits:  # no session until a slot is free: the dispatcher starts one with the instructions
+                    vault.settle_document(card, None, field="session_id")
             return document.session_id
 
         self._creating[project] += 1
         try:
-            session = await asyncio.to_thread(reopen)
-            await self._brief_document_now((project, number, card))
+            claimed = gone and await self._claim(key)
+            try:
+                session = await asyncio.to_thread(reopen, gone and not claimed)
+            except BaseException:
+                if claimed:
+                    self._starting.discard(key)
+                raise
+            if gone and not claimed:
+                await self._archive(previous)
+                log.info("%s PLAN-%03d %s waits for a free agent slot", *key)
+            else:
+                await self._brief_document_now(key, claimed=claimed)
         finally:
             self._creating[project] -= 1
         self._publish("regenerated", project, number, card, session)
@@ -961,10 +1023,11 @@ class Engine:
                 self._spawn(self._reconcile_later(row, attempt + 1, delay))
             return
         await self._drop_stale_questions(vault, key[2], snapshot, _pending_of(card))
-        if snapshot and _briefed(snapshot) and not (executing and card.pending_message):
+        if snapshot and not (executing and card.pending_message) and await self._briefed(session, snapshot, session in card.briefed_sessions):
             self.watcher.watch(session)
             if key not in self._timers:
                 self._arm(key, column)
+            await self._record_snapshot_questions(session, snapshot)
             return
         if snapshot:
             log.info("%s PLAN-%03d %s has a message its %s session never received; delivering it", *key, role)
@@ -992,24 +1055,75 @@ class Engine:
         for plan in self.registry.index.plans():
             if plan["owed"] and (plan["project"], plan["number"]) not in self._rejected:
                 for label in (SPEC, PLAN):
-                    self._start_once((plan["project"], plan["number"], label, "settle"), partial(self._settle_document_job, plan["project"], plan["number"], label))
+                    for kind, job in (("commit", self._document_commit_job), ("email", self._document_email_job)):
+                        self._start_once((plan["project"], plan["number"], label, kind), partial(self._guarded, f"{kind} {label}", partial(job, plan["project"], plan["number"], label)))
         for row in self.registry.index.cards():
             key = (row["project"], row["plan_number"], row["id"])
             if key[:2] in self._rejected:
                 continue
             if row["owed"]:
-                self._start_once((*key, "settle"), partial(self._settle_job, key))
+                self._owe_effects(key)
             if row["interrupt_owed"]:
                 self._start_once((*key, "interrupt"), partial(self._interrupt_job, key))
 
-    async def _settle_document_job(self, project: str, number: int, label: str) -> None:
-        vault = self.registry.plan_vault(project, number)
-        await self._guarded(f"the owed effects of {vault.id} {label}", partial(self._settle_document, vault, label))
+    def _owe_effects(self, key: CardKey) -> None:
+        """Start the jobs delivering a card's owed commit and email; independent, so neither gates the other."""
+        self._start_once((*key, "commit"), partial(self._guarded, f"the owed commit of {key}", partial(self._commit_job, key)))
+        self._start_once((*key, "email"), partial(self._guarded, f"the owed email of {key}", partial(self._email_job, key)))
 
-    async def _settle_job(self, key: CardKey) -> None:
-        card = await asyncio.to_thread(self.registry.plan_vault(key[0], key[1]).read_card, key[2])
-        if card.pending_effect:
-            await self._guarded(f"the owed {card.pending_effect} effects of {key}", partial(self._settle, key, card))
+    async def _commit_job(self, key: CardKey) -> None:
+        """A card's owed Done/blocked commit (`pending_effect`), compare-and-set cleared with the commit; a newer
+        marker written meanwhile is committed next. A Done commit then lets the Plan be published."""
+        project, number, card_id = key
+        vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
+        while True:
+            marker = (await asyncio.to_thread(vault.read_card, card_id)).pending_effect
+            if not marker:
+                return
+            transition = marker.partition("@")[0].partition(":")[0]
+
+            def commit() -> None:
+                vault.settle_card(card_id, None, if_value=marker)
+                try:
+                    git.commit_vault(vault, transition, card_id)
+                except BaseException:  # also when cancelled (shutdown): still owed, the tick tries again
+                    vault.settle_card(card_id, marker, if_value=None)
+                    raise
+
+            async with self._lock((project, number, "PR")):  # never pushed while this commit is in flight
+                await self._git(f"The {card_id} {transition} commit", commit)
+            if transition == "card_done":
+                self._start_once((project, number, "PR"), partial(self._publish_plan, project, number))
+
+    async def _email_job(self, key: CardKey) -> None:
+        """A card's owed Done/blocked email (`pending_email`): retried with backoff (bounded), then given up; the marker
+        is compare-and-set cleared, so a newer one written meanwhile is sent next."""
+        project, number, card_id = key
+        vault = self.registry.plan_vault(project, number)
+        while True:
+            card = await asyncio.to_thread(vault.read_card, card_id)
+            marker = card.pending_email
+            if not marker:
+                return
+            if marker.startswith("card_blocked"):
+                reason = next((e.text for e in reversed(card.log) if e.kind == "blocked"), "blocked")
+                make = partial(self.notifier.card_blocked, project, number, card, reason)
+            else:
+                make = partial(self.notifier.card_done, project, number, card)
+            await self._send_email(f"The {card_id} {marker.partition('@')[0]} email", make)
+            await asyncio.to_thread(vault.settle_card, card_id, None, field="pending_email", if_value=marker)
+
+    async def _send_email(self, what: str, make: Callable) -> bool:
+        """Send, retried with backoff while it fails; after the last attempt it is logged and given up."""
+        attempts = self.config.session_start_attempts
+        for attempt in range(1, attempts + 1):
+            if await self._sent(make()):
+                return True
+            if attempt < attempts:
+                log.warning("%s could not be sent (attempt %d of %d)", what, attempt, attempts)
+                await asyncio.sleep(self._backoff(attempt))
+        log.error("%s could not be sent after %d attempts; given up", what, attempts)
+        return False
 
     async def _interrupt_job(self, key: CardKey) -> None:
         """Stop the turn of a blocked card's session, retried with backoff; until then the card keeps its slot."""
@@ -1030,7 +1144,7 @@ class Engine:
                 except OmnigentError as error:
                     done, failure = False, error
                 if done:
-                    await asyncio.to_thread(vault.update_card, key[2], _set(pending_interrupt=None))
+                    await asyncio.to_thread(vault.settle_card, key[2], None, field="pending_interrupt", if_value=session)
                     await self._guarded("dispatching", self.dispatch)  # its slot is free now
                     return
             log.warning("%s PLAN-%03d %s: interrupting session %s failed (attempt %d of %d): %s", *key, session, attempt, attempts, failure)
@@ -1058,7 +1172,9 @@ class Engine:
             if document and document[1] and (document[2] or (plan["project"], plan["number"], document[0]) in self._starting):
                 count += 1
         for c in self.registry.index.cards():
-            if c["column"] in ACTIVE_COLUMNS and ((c["attention"] != "blocked" and not c["awaiting_slot"]) or c["interrupt_owed"]):
+            if c["column"] in ACTIVE_COLUMNS and c["attention"] != "blocked" and not c["awaiting_slot"]:
+                count += 1
+            if c["interrupt_owed"]:  # a session that may still run (e.g. the evaluator of a card retried meanwhile)
                 count += 1
         return count + len(self.registry.index.errors)
 
@@ -1154,14 +1270,16 @@ class Engine:
             await asyncio.to_thread(vault.update_card, card_id, _set(generator_session_id=session, branch=card_branch(number, card_id)))
             snapshot = {}
         self.watcher.watch(session)
-        if not _briefed(snapshot):
+        briefed = await self._briefed(session, snapshot, session in card.briefed_sessions)
+        if not briefed:
             first = await asyncio.to_thread(generator_message, self._project(project), vault, card_id, worktree)
             await self._retrying(f"Briefing generator {session}", partial(self.client.send_message, session, first + (f"\n{text}" if text else "")))
-            self._publish("card_assigned", project, number, card_id, session, role=GENERATOR_ROLE)
         elif text:
             await self._retrying(f"Sending instructions to generator {session}", partial(self.client.send_message, session, text))
-        if text:
-            await asyncio.to_thread(vault.update_card, card_id, _set(pending_message=None))
+        if not briefed or text:
+            await asyncio.to_thread(vault.update_card, card_id, partial(_delivered, session, text))
+        if not briefed:
+            self._publish("card_assigned", project, number, card_id, session, role=GENERATOR_ROLE)
         self._arm(key, "executing")
 
     async def _start_evaluator(self, key: CardKey) -> None:
@@ -1185,9 +1303,10 @@ class Engine:
             await asyncio.to_thread(vault.update_card, card_id, lambda c: c.evaluator_session_ids.append(session))
             snapshot = {}
         self.watcher.watch(session)
-        if not _briefed(snapshot):
+        if not await self._briefed(session, snapshot, session in card.briefed_sessions):
             message = await asyncio.to_thread(evaluator_message, self._project(project), vault, card_id, worktree)
             await self._retrying(f"Briefing evaluator {session}", partial(self.client.send_message, session, message))
+            await asyncio.to_thread(vault.update_card, card_id, partial(_delivered, session, None))
             self._publish("card_assigned", project, number, card_id, session, role=EVALUATOR_ROLE)
         self._arm(key, "reviewing")
 
@@ -1235,17 +1354,19 @@ class Engine:
         for divergence in divergences:
             log.warning("%s PLAN-%03d %s: %s final JSON diverges from the MCP calls (%s); the final JSON prevails", *key, role, divergence)
 
-    async def _not_final(self, key: CardKey, session: str, role: str, turn: TurnEnd, problem: str) -> None:
-        """A turn without a valid final JSON: re-prompt (bounded), then block; a chat answer is left alone."""
+    async def _not_final(self, key: CardKey, card: Card, session: str, role: str, turn: TurnEnd, problem: str) -> None:
+        """A turn without a valid final JSON: re-prompt (bounded, counted in the vault), then block; a chat answer is
+        left alone."""
         stage = "Executing" if role == GENERATOR_ROLE else "Reviewing"
         if not turn.awaited:
             log.info("%s PLAN-%03d %s: the %s answered a chat; the card stays in %s", *key, role, stage)
             return
-        if turn.reprompts >= MAX_REPROMPTS:
-            await self._block(key, f"The {role} ended {turn.reprompts + 1} turns without the required final JSON: {problem}.")
+        if card.reprompts >= MAX_REPROMPTS:
+            await self._block(key, f"The {role} ended {card.reprompts + 1} turns without the required final JSON: {problem}.")
             return
         log.info("%s PLAN-%03d %s: the %s turn ended without a valid final JSON (%s); asking for it again", *key, role, problem)
         await self._retrying(f"Re-prompting {role} {session}", partial(self.client.send_message, session, reprompt_message(key[2], role, problem)))
+        await asyncio.to_thread(self.registry.plan_vault(key[0], key[1]).update_card, key[2], _set(reprompts=card.reprompts + 1))
 
     async def _generator_done(self, key: CardKey, session: str, turn: TurnEnd) -> None:
         project, number, card_id = key
@@ -1258,7 +1379,7 @@ class Engine:
             return
         problem = _generator_problem(turn.text)
         if problem is not None:
-            await self._not_final(key, session, GENERATOR_ROLE, turn, problem)
+            await self._not_final(key, card, session, GENERATOR_ROLE, turn, problem)
             return
         summary = parse_final_json(turn.text)["summary"].strip()
         divergences = []
@@ -1276,7 +1397,7 @@ class Engine:
                 card.log.append(entry)
             else:
                 card.log[-1] = entry
-            card.column, card.review_start = "reviewing", len(card.evaluator_session_ids)
+            card.column, card.review_start, card.reprompts = "reviewing", len(card.evaluator_session_ids), 0
             for criterion in card.criteria:  # the new evaluation starts clean
                 criterion.result = criterion.evidence = None
 
@@ -1297,7 +1418,7 @@ class Engine:
             return
         problem = _evaluator_problem(turn.text)
         if problem is not None:
-            await self._not_final(key, session, EVALUATOR_ROLE, turn, problem)
+            await self._not_final(key, card, session, EVALUATOR_ROLE, turn, problem)
             return
         verdict = parse_final_json(turn.text)
         final = {entry["id"]: entry for entry in verdict["criteria"]}
@@ -1338,11 +1459,12 @@ class Engine:
         document = await asyncio.to_thread(vault.read_plan)
         if document is None or document.session_id != session or document.status != "under_development" or document.pending_message or not turn.awaited:
             return
-        if turn.reprompts >= MAX_REPROMPTS:
-            log.warning("%s %s: the planner ended %d turns without a successful plan_submit", project, vault.id, turn.reprompts + 1)
+        if document.reprompts >= MAX_REPROMPTS:
+            log.warning("%s %s: the planner ended %d turns without a successful plan_submit", project, vault.id, document.reprompts + 1)
             self._publish("document_stalled", project, number, PLAN, session)
             return
         await self._retrying(f"Re-prompting planner {session}", partial(self.client.send_message, session, planner_reprompt_message()))
+        await asyncio.to_thread(vault.settle_document, PLAN, document.reprompts + 1, field="reprompts")
 
     async def _send_back(self, key: CardKey, kind: str, reason: str, message: Callable[[Card], str], record=None) -> None:
         """A cycle ended without approval: `iteration + 1` and back to Executing with `message` owed to the generator
@@ -1358,7 +1480,8 @@ class Engine:
             if card.iteration < MAX_ITERATIONS:
                 card.column, card.pending_message = "executing", message(card)
             else:
-                card.attention, card.pending_effect, card.pending_interrupt = "blocked", "card_blocked", _running_session(card)
+                card.attention, card.pending_interrupt = "blocked", _running_session(card)
+                card.pending_effect, card.pending_email = _owed("card_blocked"), _owed("card_blocked")
                 card.log.append(LogEntry(card.iteration, "blocked", blocked))
 
         card = await asyncio.to_thread(vault.update_card, card_id, back)
@@ -1384,14 +1507,14 @@ class Engine:
             await self._send_back(key, "card_merge_conflict", reason, lambda card: rebase_message(vault, card, merge.conflicts))
             return
         await self._git(f"The {card_id} card_merged commit", git.commit_vault, vault, "card_merged", card_id)
-        card = await asyncio.to_thread(vault.update_card, card_id, _set(column="done", pending_effect="card_done"))
+        card = await asyncio.to_thread(vault.update_card, card_id, _set(column="done", pending_effect=_owed("card_done"), pending_email=_owed("card_done")))
         self._disarm(key)
         for session in filter(None, [card.generator_session_id, *card.evaluator_session_ids]):
             self.watcher.unwatch(session)
             self._handled.pop(session, None)
         self._publish("card_done", project, number, card_id, commit=merge.commit)
         # Done is written: what follows never re-enters the transition's error path (it is owed, then retried).
-        self._start_once((*key, "settle"), partial(self._settle_job, key))
+        self._owe_effects(key)
         self._start_once((project, number, "PR"), partial(self._publish_plan, project, number))
         await self._guarded("dispatching", self.dispatch)
 
@@ -1405,7 +1528,8 @@ class Engine:
             return
 
         def mutate(card: Card) -> None:
-            card.attention, card.pending_effect, card.pending_interrupt = "blocked", "card_blocked", _running_session(card)
+            card.attention, card.pending_interrupt = "blocked", _running_session(card)
+            card.pending_effect, card.pending_email = _owed("card_blocked"), _owed("card_blocked")
             card.log.append(LogEntry(card.iteration, "blocked", reason))
 
         await self._blocked(key, await asyncio.to_thread(vault.update_card, card_id, mutate), reason)
@@ -1421,39 +1545,8 @@ class Engine:
         if card.pending_interrupt:
             self.watcher.unwatch(card.pending_interrupt)
             self._start_once((*key, "interrupt"), partial(self._interrupt_job, key))
-        self._start_once((*key, "settle"), partial(self._settle_job, key))
+        self._owe_effects(key)
         await self._guarded("dispatching", self.dispatch)
-
-    async def _settle(self, key: CardKey, card: Card) -> None:
-        """Deliver the effects a Done/blocked write left owed (`pending_effect`): the email, then the vault commit
-        together with clearing the marker. Also run by startup and the tick, so delivery is at least once."""
-        project, number, card_id = key
-        vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
-        if not card.pending_effect:
-            return
-        transition, _, owed = card.pending_effect.partition(":")
-        if owed != "commit":  # the email first (once actually sent), then only the commit is owed
-            if transition == "card_blocked":
-                sending = self.notifier.card_blocked(project, number, card, next((e.text for e in reversed(card.log) if e.kind == "blocked"), "blocked"))
-            else:
-                sending = self.notifier.card_done(project, number, card)
-            if not await self._sent(sending):
-                log.warning("%s PLAN-%03d %s: the %s email could not be sent; the tick tries again", *key, transition)
-                return
-            await asyncio.to_thread(vault.settle_card, card_id, f"{transition}:commit")
-
-        def commit() -> None:
-            vault.settle_card(card_id)
-            try:
-                git.commit_vault(vault, transition, card_id)
-            except GitError:
-                vault.settle_card(card_id, f"{transition}:commit")  # still owed: the tick tries again
-                raise
-
-        async with self._lock((project, number, "PR")):  # never pushed while this commit is in flight
-            await self._git(f"The {card_id} {transition} commit", commit)
-        if transition == "card_done":
-            self._start_once((project, number, "PR"), partial(self._publish_plan, project, number))
 
     @staticmethod
     async def _sent(future) -> bool:
@@ -1561,9 +1654,13 @@ class Engine:
                 raise EngineError(f"{card} is not blocked; Retry applies only to a blocked card")
             message = retry_message(current, instructions)
             async with self._dispatch_lock:
-                free = current.pending_interrupt is not None or self.config.max_concurrent_agents - self.active_sessions() > 0
+                # Resuming the very session whose interrupt is owed reuses its slot (no interrupt needed any more);
+                # another one (e.g. the evaluator) stays owed, keeps its slot, and the generator needs a slot of its own.
+                resumed = current.pending_interrupt is not None and current.pending_interrupt == current.generator_session_id
+                free = resumed or self.config.max_concurrent_agents - self.active_sessions() > 0
                 attention = "question" if current.question else "none"
-                fields = dict(iteration=0, attention=attention, column="executing", pending_message=message, awaiting_slot=not free, pending_interrupt=None)
+                interrupt = None if resumed else current.pending_interrupt
+                fields = dict(iteration=0, attention=attention, column="executing", pending_message=message, awaiting_slot=not free, pending_interrupt=interrupt)
                 await asyncio.to_thread(vault.update_card, card, _set(**fields))
             self._publish("card_retried", project, number, card, instructions=instructions.strip() if instructions else None, waiting=not free)
         if free:

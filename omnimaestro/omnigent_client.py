@@ -167,11 +167,12 @@ class OmnigentClient:
         event = {"type": "message", "data": {"role": "user", "content": [{"type": "input_text", "text": text}]}}
         return await self._request("POST", f"/v1/sessions/{session_id}/events", json=event)
 
-    async def stream(self, session_id: str) -> AsyncIterator[StreamEvent]:
-        """Live SSE events of a session (no replay; reconcile with `get_session`). Ends on `[DONE]` or close."""
+    async def stream(self, session_id: str, *, idle_timeout: float | None = None) -> AsyncIterator[StreamEvent]:
+        """Live SSE events of a session (no replay; reconcile with `get_session`). Ends on `[DONE]` or close; a stream
+        silent for `idle_timeout` seconds raises OmnigentError (the caller reconnects and re-snapshots)."""
         path = f"/v1/sessions/{session_id}/stream"
         try:
-            async with self._http.stream("GET", path, timeout=httpx.Timeout(None, connect=10.0)) as response:
+            async with self._http.stream("GET", path, timeout=httpx.Timeout(None, connect=10.0, read=idle_timeout)) as response:
                 if not response.is_success:
                     await response.aread()
                     raise OmnigentAPIError("GET", path, response.status_code, _body(response))

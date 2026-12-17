@@ -143,9 +143,11 @@ class Document:
     pending_message: str | None = None
     pending_effect: str | None = None
     pending_email: str | None = None  # the "submitted for review" email still owed
+    briefed_session: str | None = None  # the session that got its first message (recorded once sent)
+    reprompts: int = 0  # re-prompts sent since the engine's last other message
 
 
-DOCUMENT_OPTIONAL = ("queued_questions", "pending_message", "pending_effect", "pending_email")
+DOCUMENT_OPTIONAL = ("queued_questions", "pending_message", "pending_effect", "pending_email", "briefed_session", "reprompts")
 
 
 def _read_document(path: Path) -> Document:
@@ -237,6 +239,11 @@ class Card:
     # to be interrupted (still holding its slot).
     awaiting_slot: bool = False
     pending_interrupt: str | None = None
+    # The Done/blocked email still owed (tracked apart from the commit: one never gates the other), the sessions
+    # that got their first message (recorded once sent), and the re-prompts since the engine's last other message.
+    pending_email: str | None = None
+    briefed_sessions: list[str] = field(default_factory=list)
+    reprompts: int = 0
 
     @property
     def current_evaluator(self) -> str | None:
@@ -245,7 +252,10 @@ class Card:
         return ids[-1] if len(ids) > (self.review_start or 0) else None
 
 
-ENGINE_FIELDS = ("review_start", "pending_message", "pending_effect", "queued_questions", "awaiting_slot", "pending_interrupt")  # card bookkeeping the agents never see
+ENGINE_FIELDS = (
+    "review_start", "pending_message", "pending_effect", "queued_questions", "awaiting_slot", "pending_interrupt", "pending_email",
+    "briefed_sessions", "reprompts",
+)  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
 
 
@@ -284,7 +294,7 @@ def _render_card(card: Card) -> str:
         label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
         lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
     meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | _optional_meta(None, "none", card.question)
-    meta |= {name: getattr(card, name) for name in ENGINE_FIELDS if getattr(card, name) not in (None, [], False)}
+    meta |= {name: getattr(card, name) for name in ENGINE_FIELDS if getattr(card, name) not in (None, [], False, 0)}
     return _dump(meta, "\n".join(lines).rstrip("\n") + "\n")
 
 
@@ -357,6 +367,9 @@ def _read_card(path: Path, text: str | None = None) -> Card:
         queued_questions=meta.get("queued_questions") or [],
         awaiting_slot=bool(meta.get("awaiting_slot", False)),
         pending_interrupt=meta.get("pending_interrupt"),
+        pending_email=meta.get("pending_email"),
+        briefed_sessions=meta.get("briefed_sessions") or [],
+        reprompts=int(meta.get("reprompts") or 0),
     )
     _validate_card(path, card)
     return card
@@ -594,13 +607,16 @@ class PlanVault:
             self._sync()
             return card
 
-    def settle_card(self, card_id: str, effect: str | None = None) -> Card:
-        """Set `pending_effect` (None clears it once delivered); engine bookkeeping, so allowed in Done too."""
+    def settle_card(self, card_id: str, effect: str | None = None, *, field: str = "pending_effect", if_value=KEEP) -> Card:
+        """Set a bookkeeping field (`pending_effect` by default; None clears a delivered marker); allowed in Done too.
+
+        `if_value` makes it a compare-and-set: written only while the field still holds that value.
+        """
         with _LOCK:
             path = self.card_path(card_id)
             card = _read_card(path)
-            if card.pending_effect != effect:
-                card.pending_effect = effect
+            if getattr(card, field) != effect and (if_value is KEEP or getattr(card, field) == if_value):
+                setattr(card, field, effect)
                 _atomic_write(path, _render_card(card))
                 self._sync()
             return card

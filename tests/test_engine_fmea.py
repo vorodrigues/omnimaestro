@@ -269,7 +269,7 @@ def test_startup_survives_owed_effects_it_cannot_deliver_yet(project, fake, smtp
 
     vault = asyncio.run(first_run())
     # Hand edits / crash leftovers: a blocked card with an owed effect and no Blocked log entry, and a stale index.lock.
-    vault.update_card("CARD-01", _set(attention="blocked", pending_effect="card_blocked"))
+    vault.update_card("CARD-01", _set(attention="blocked", pending_effect="card_blocked@x", pending_email="card_blocked@y"))
     lock = gitdir(vault.path) / "index.lock"
     lock.write_text("")
 
@@ -810,7 +810,8 @@ def test_an_email_counts_only_once_actually_sent(project, fake, smtp_sink, monke
     monkeypatch.setattr(notifications_module.SmtpChannel, "send", flaky)
 
     async def scenario():
-        async with running(project.parent, fake, *smtp_args(smtp_sink), executing_timeout=0.3, tick_interval=0.1) as app:
+        retries = {"session_start_attempts": 200, "session_start_base_delay": 0.01, "session_start_max_delay": 0.02}  # outlast the outage
+        async with running(project.parent, fake, *smtp_args(smtp_sink), executing_timeout=0.3, tick_interval=0.1, **retries) as app:
             engine = app.state.engine
             vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
             await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
@@ -831,10 +832,11 @@ def test_an_email_counts_only_once_actually_sent(project, fake, smtp_sink, monke
             down.append(True)
             await until(lambda: vault.read_card("CARD-01").attention == "blocked")
             await asyncio.sleep(0.3)
-            assert card_emails(smtp_sink) == [] and vault.read_card("CARD-01").pending_effect == "card_blocked"  # the email is still owed
+            assert card_emails(smtp_sink) == [] and vault.read_card("CARD-01").pending_email  # the email is still owed
+            await until(lambda: "PLAN-001: CARD-01 blocked" in commits(project))  # the commit never waits for the email
             down.clear()
             await until(lambda: f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 blocked: A" in card_emails(smtp_sink))
-            await until(lambda: vault.read_card("CARD-01").pending_effect is None)
+            await until(lambda: vault.read_card("CARD-01").pending_email is None)
             assert card_emails(smtp_sink).count(f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 blocked: A") == 1
 
     asyncio.run(scenario())
@@ -927,3 +929,176 @@ def test_an_owed_commit_retrying_never_stalls_the_reconciliation_of_other_cards(
             failing.clear()
 
     asyncio.run(restart())
+
+
+# --- Iteration 7: G1-G7 ---------------------------------------------------------------------------
+
+import threading  # noqa: E402
+
+
+def tool_items(n: int) -> list[dict]:
+    return [{"id": f"item_tool_{k}", "type": "function_call" if k % 2 == 0 else "function_call_output"} for k in range(n)]
+
+
+def test_retrying_a_card_whose_evaluator_interrupt_failed_waits_for_a_slot(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, "--max-concurrent-agents", "1", reviewing_timeout=0.3, tick_interval=0.1) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01")
+            evaluator = await assigned(app, "CARD-01", "evaluator")
+            fake.script("POST", f"/v1/sessions/{evaluator}/events", 503, {"error": {"code": "unavailable", "message": "busy"}})
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            sent = len(messages(fake, generator))
+            await engine.retry(PROJECT, 1, "CARD-01")  # the evaluator may still run: the generator needs a slot of its own
+            await asyncio.sleep(0.4)
+            card = vault.read_card("CARD-01")
+            assert (card.awaiting_slot, card.pending_interrupt) == (True, evaluator) and len(messages(fake, generator)) == sent
+            assert running_sessions(fake) == 1 and engine.active_sessions() == 1
+            fake.overrides.clear()
+            await until(lambda: len(messages(fake, generator)) == sent + 1)  # once the evaluator's turn is stopped
+            assert vault.read_card("CARD-01").pending_interrupt is None and running_sessions(fake) == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_permanently_failing_email_never_holds_the_commit_push_or_pr(project, fake, smtp_sink, monkeypatch, caplog):
+    caplog.set_level(logging.ERROR, logger="omnimaestro.engine")
+    monkeypatch.setattr(notifications_module, "SEND_RETRY_DELAY", 0.01)
+
+    def down(self, notification):
+        raise ConnectionRefusedError(61, "Connection refused (SMTP unreachable)")
+
+    monkeypatch.setattr(notifications_module.SmtpChannel, "send", down)
+    remote, prs = project.parent.parent / "remote.git", FakePullRequests()
+
+    async def scenario():
+        async with running(project.parent, fake, *smtp_args(smtp_sink), prs=prs, session_start_attempts=2) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            await assigned(app, "CARD-03")
+            await finish(app, fake, vault, "CARD-01")
+            await finish(app, fake, vault, "CARD-03")
+            await assigned(app, "CARD-02")
+            await finish(app, fake, vault, "CARD-02")
+            await until(lambda: "plan_published" in kinds(app))
+            assert {f"PLAN-001: {card} done" for card in ("CARD-01", "CARD-02", "CARD-03")} <= set(commits(project))
+            await until(lambda: all(vault.read_card(card).pending_email is None for card in ("CARD-01", "CARD-02", "CARD-03")))
+            assert "given up" in caplog.text and smtp_sink.messages == []
+
+    asyncio.run(scenario())
+    assert_published_once(project, remote, prs)
+
+
+def test_a_busy_session_with_a_long_tool_only_history_is_never_briefed_again(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            return vault, await assigned(app, "CARD-01"), await assigned(app, "CARD-03")
+
+    vault, a, c = asyncio.run(first_run())
+    # Both are mid-turn with 150 tool items since their first message (beyond the 100-item snapshot window).
+    for session in (a, c):
+        fake.sessions[session]["items"] += tool_items(150)
+        fake.sessions[session]["status"] = "running"
+    vault.update_card("CARD-03", _set(briefed_sessions=[]))  # C was briefed before the record existed (legacy)
+    sent = {session: len(messages(fake, session)) for session in (a, c)}
+
+    async def restart():
+        async with running(project.parent, fake, tick_interval=0.1):
+            await asyncio.sleep(0.6)  # startup and several ticks
+            assert {session: len(messages(fake, session)) for session in (a, c)} == sent
+
+    asyncio.run(restart())
+
+
+def test_regenerating_a_document_whose_session_is_gone_waits_for_a_slot(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, "--max-concurrent-agents", "1", tick_interval=0.1) as app:
+            engine = app.state.engine
+            first = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            specifier = first.read_spec().session_id
+            await mcp(app, specifier, "spec_submit", SPEC_BODY)  # under review: its slot is free
+            fake.reply(specifier, "SPEC submitted.")
+            second = await engine.create_plan(PROJECT, "Second", "Plan two.")  # takes the only slot
+            other = second.read_spec().session_id
+            del fake.sessions[specifier]  # the first SPEC's session is gone
+            sessions = len(fake.calls("POST", "/v1/sessions"))
+            await engine.regenerate(PROJECT, 1, "SPEC", "Add retries.")
+            await asyncio.sleep(0.4)
+            spec = first.read_spec()
+            assert (spec.session_id, spec.pending_message) == (None, "Add retries.") and len(fake.calls("POST", "/v1/sessions")) == sessions
+            await mcp(app, other, "spec_submit", SPEC_BODY)  # the slot frees
+            await until(lambda: first.read_spec().session_id is not None and first.read_spec().pending_message is None)
+            new = first.read_spec().session_id
+            assert messages(fake, new)[0].startswith("# Omnimaestro SPECIFIER assignment") and messages(fake, new)[0].endswith("Add retries.")
+
+    asyncio.run(scenario())
+
+
+def test_a_question_whose_event_was_lost_on_a_connected_stream_is_recorded_by_the_tick(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            engine = app.state.engine
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            engine.watcher.reconnect_delay = 1000  # the stream stays "connected" and silent from now on
+            await asyncio.sleep(0.2)
+            fake.sessions[generator]["pending_elicitations"] = [APPROVAL]
+            await until(lambda: vault.read_card("CARD-01").attention == "question")
+            assert vault.read_card("CARD-01").question["elicitation_id"] == APPROVAL["elicitation_id"]
+
+    asyncio.run(scenario())
+
+
+def test_a_planner_turn_end_lost_on_a_connected_stream_is_reprompted_by_the_tick(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await engine.approve(PROJECT, 1, "SPEC")
+            planner = vault.read_plan().session_id
+            engine.watcher.reconnect_delay = 1000
+            await asyncio.sleep(0.2)
+            fake.reply(planner, "I wrote the PLAN.")  # but no plan_submit, and its idle event never arrives
+            await until(lambda: len(messages(fake, planner)) == 2)
+            assert messages(fake, planner)[-1].startswith(REPROMPT)
+
+    asyncio.run(scenario())
+
+
+def test_a_second_block_while_the_first_email_is_sending_gets_its_own_email(project, fake, smtp_sink, monkeypatch):
+    send, gate, calls = notifications_module.SmtpChannel.send, threading.Event(), []
+
+    def slow_first(self, notification):
+        calls.append(notification.subject)
+        if len(calls) == 1 and "blocked" in notification.subject:
+            gate.wait(10)
+        return send(self, notification)
+
+    monkeypatch.setattr(notifications_module.SmtpChannel, "send", slow_first)
+
+    async def scenario():
+        async with running(project.parent, fake, *smtp_args(smtp_sink), executing_timeout=0.3) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await until(lambda: len(smtp_sink.messages) == 1)
+            calls.clear()
+            await engine.approve(PROJECT, 1, "SPEC")
+            await mcp(app, vault.read_plan().session_id, "plan_submit", DAG_PLAN)
+            await until(lambda: len(smtp_sink.messages) == 2)
+            calls.clear()
+            await engine.approve(PROJECT, 1, "PLAN")
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")  # its email is stuck sending
+            await until(lambda: calls)
+            await engine.retry(PROJECT, 1, "CARD-01")
+            await until(lambda: kinds(app).count("card_blocked") >= 3)  # CARD-01 twice, CARD-03 once
+            await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            gate.set()
+            await until(lambda: card_emails(smtp_sink).count(f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 blocked: A") == 2)
+            await until(lambda: vault.read_card("CARD-01").pending_email is None)
+
+    asyncio.run(scenario())

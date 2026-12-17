@@ -35,12 +35,14 @@ class SessionWatcher:
         on_resolved: OnResolved,
         on_turn_end: OnTurnEnd | None = None,
         reconnect_delay: float = 1.0,
+        idle_timeout: float = 300.0,
     ):
         self.client = client
         self.on_elicitation = on_elicitation
         self.on_resolved = on_resolved
         self.on_turn_end = on_turn_end
         self.reconnect_delay = reconnect_delay
+        self.idle_timeout = idle_timeout  # a silent stream is reopened (and the snapshot read again)
         self._tasks: dict[str, asyncio.Task] = {}
 
     @property
@@ -100,7 +102,7 @@ class SessionWatcher:
                 was_idle, idle = idle, snapshot.get("status") == "idle"
                 if idle and was_idle is not True and self.on_turn_end is not None:
                     await self._call(self.on_turn_end, session_id)
-                async for event in self.client.stream(session_id):
+                async for event in self.client.stream(session_id, idle_timeout=self.idle_timeout):
                     try:  # one malformed event is skipped, never the end of the watch
                         if event.event == "session.status" and isinstance(event.data, dict):
                             idle = event.data.get("status") == "idle"

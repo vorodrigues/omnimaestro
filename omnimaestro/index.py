@@ -109,7 +109,7 @@ class Index:
                 "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project, plan.number, card.id, card.title, str(card_path), card.column, card.attention, json.dumps(card.depends_on),
                  card.iteration, card.branch, card.generator_session_id, json.dumps(card.evaluator_session_ids), card.updated_at,
-                 int(card.awaiting_slot), int(card.pending_interrupt is not None), int(card.pending_effect is not None)),
+                 int(card.awaiting_slot), int(card.pending_interrupt is not None), int(card.pending_effect is not None or card.pending_email is not None)),
             )
 
     def _skip(self, path: str, error: Exception) -> None:
