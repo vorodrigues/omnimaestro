@@ -808,9 +808,9 @@ class Engine:
             with VAULT_LOCK:
                 write = vault.write_spec if card == SPEC else vault.write_plan
                 document = _require_review(card, _document(vault, card), expected_updated_at)
-                write(body=edits, status="under_development", pending_message=instructions)
-                if waits:  # no session until a slot is free: the dispatcher starts one with the instructions
+                if waits:  # no session until a slot is free (cleared first: never worked on with the gone session)
                     vault.settle_document(card, None, field="session_id")
+                write(body=edits, status="under_development", pending_message=instructions)
             return document.session_id
 
         self._creating[project] += 1
