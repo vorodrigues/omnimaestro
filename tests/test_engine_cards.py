@@ -115,6 +115,11 @@ async def finish(app, fake, vault, card: str, n: int = 1) -> None:
     await until(lambda: vault.read_card(card).column == "done")
 
 
+def unstamped(text: str) -> str:
+    """The embedded card file's `updated_at` changes when the delivery is recorded right after the send."""
+    return re.sub(r"updated_at: .*", "updated_at: -", text)
+
+
 def columns(vault) -> dict[str, str]:
     return {card.id: card.column for card in vault.list_cards()}
 
@@ -170,7 +175,7 @@ def test_dag_a_and_c_enter_executing_together_and_b_only_after_a_is_done(project
                 assert fake.sessions[session]["agent_id"] == app.state.omnigent.agent_ids[GENERATOR]
                 assert fake.sessions[session]["workspace"] == str(worktree.resolve())
                 assert (vault.read_card(card).generator_session_id, vault.read_card(card).branch) == (session, f"omnimaestro/plan-001-card-{card[-2:]}")
-                assert messages(fake, session) == [generator_message(app.state.registry.projects[PROJECT], vault, card, worktree)]
+                assert list(map(unstamped, messages(fake, session))) == [unstamped(generator_message(app.state.registry.projects[PROJECT], vault, card, worktree))]
 
             await generate(app, fake, vault, "CARD-01")
             await assigned(app, "CARD-01", "evaluator")
@@ -447,7 +452,6 @@ def test_session_start_failures_back_off_exponentially_then_block_and_retry_star
             worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
             first = generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)
             # The pending message is cleared after the send: only `updated_at` of the embedded card may differ.
-            unstamped = lambda text: re.sub(r"updated_at: .*", "updated_at: -", text)  # noqa: E731
             assert list(map(unstamped, messages(fake, generator))) == [unstamped(first + "\n" + retry_message(card, None))]
             assert (card.column, card.attention, card.generator_session_id) == ("executing", "none", generator)
 
@@ -509,7 +513,7 @@ def test_stopping_with_cards_in_executing_and_restarting_redispatches_each_exact
             new_a = await assigned(app, "CARD-01")
             evaluator = await assigned(app, "CARD-03", "evaluator")  # the missed turn end, reconciled from the snapshot
             worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
-            assert messages(fake, new_a) == [generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)]
+            assert list(map(unstamped, messages(fake, new_a))) == [unstamped(generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree))]
             card = vault.read_card("CARD-03")
             assert (card.column, card.generator_session_id, card.log[-1].text) == ("reviewing", c, "C built.")
             await engine.start()  # reconciliation is idempotent
@@ -745,7 +749,7 @@ def test_a_restart_between_recording_the_generator_and_its_first_message_deliver
             assert await assigned(app, "CARD-01") == generator
             await asyncio.sleep(0.2)
             worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
-            assert messages(fake, generator) == [generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)]
+            assert list(map(unstamped, messages(fake, generator))) == [unstamped(generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree))]
             assert len(fake.calls("POST", "/v1/sessions")) == sessions  # the recorded session is kept
             await generate(app, fake, vault, "CARD-01")
             await assigned(app, "CARD-01", "evaluator")
@@ -1027,7 +1031,7 @@ def test_a_transient_error_sending_the_first_message_is_retried_without_blocking
             a, c = await assigned(app, "CARD-01"), await assigned(app, "CARD-03")
             git, target = app.state.registry.gits[PROJECT], app.state.registry.projects[PROJECT]
             for card, session in (("CARD-01", a), ("CARD-03", c)):
-                assert messages(fake, session) == [generator_message(target, vault, card, git.card_worktree(1, card))]
+                assert list(map(unstamped, messages(fake, session))) == [unstamped(generator_message(target, vault, card, git.card_worktree(1, card)))]
             assert "card_blocked" not in kinds(app) and all(vault.read_card(card).attention == "none" for card in ("CARD-01", "CARD-03"))
             await generate(app, fake, vault, "CARD-01")
             await assigned(app, "CARD-01", "evaluator")
@@ -1118,7 +1122,7 @@ def test_the_tick_redispatches_a_card_whose_session_was_deleted_at_runtime_once(
             await asyncio.sleep(0.4)
             assert new != generator and assignments(app, "CARD-01") == [generator, new]
             worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
-            assert messages(fake, new) == [generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)]
+            assert list(map(unstamped, messages(fake, new))) == [unstamped(generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree))]
 
     asyncio.run(scenario())
 
