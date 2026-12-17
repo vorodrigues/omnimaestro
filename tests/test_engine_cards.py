@@ -10,7 +10,8 @@ import pytest
 
 from fake_omnigent import HOST_ID
 from omnimaestro.agent_context import evaluator_message, generator_message, planner_message, rebase_message, rejection_message, retry_message, specifier_message
-from omnimaestro.agents import EVALUATOR, GENERATOR
+from omnimaestro.agents import EVALUATOR, GENERATOR, PLANNER, SPECIFIER
+from omnimaestro.gitops import GitError
 from omnimaestro.engine import EngineError, SessionStartError, _set, parse_final_json
 from omnimaestro.omnigent import OmnigentError
 from omnimaestro.omnigent_client import OmnigentAPIError
@@ -1129,3 +1130,129 @@ def test_the_tick_publishes_a_plan_whose_publish_retries_were_exhausted(project,
 
     asyncio.run(scenario())
     assert_published_once(project, remote, prs)
+
+
+# --- Failure-mode analysis: specifier/planner, Regenerate, runner relaunch, owed effects ----------
+
+
+def test_a_transient_error_sending_the_specifier_first_message_is_retried(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            fail_next_send(app, fake, SPECIFIER)
+            vault = await app.state.engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            specifier = vault.read_spec().session_id
+            worktree = app.state.registry.gits[PROJECT].plan_worktree(1)
+            assert messages(fake, specifier) == [specifier_message(app.state.registry.projects[PROJECT], vault, worktree, TITLE, DESCRIPTION)]
+
+    asyncio.run(scenario())
+
+
+def test_a_restart_briefs_a_specifier_recorded_before_its_first_message_once(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            hang_first_messages(app, fake, SPECIFIER)
+            creating = asyncio.create_task(app.state.engine.create_plan(PROJECT, TITLE, DESCRIPTION))
+            await until(lambda: app.state.registry.index.plans() and app.state.registry.index.plans()[0]["spec_session_id"])
+            creating.cancel()
+            return app.state.registry.index.plans()[0]["spec_session_id"]
+
+    specifier = asyncio.run(first_run())
+    assert messages(fake, specifier) == []
+    sessions = len(fake.calls("POST", "/v1/sessions"))
+
+    async def second_run():
+        async with running(project.parent, fake) as app:
+            await until(lambda: len(messages(fake, specifier)) == 1)
+            await asyncio.sleep(0.2)
+            vault, worktree = app.state.registry.plan_vault(PROJECT, 1), app.state.registry.gits[PROJECT].plan_worktree(1)
+            assert messages(fake, specifier) == [specifier_message(app.state.registry.projects[PROJECT], vault, worktree, TITLE, DESCRIPTION)]
+
+    asyncio.run(second_run())
+    assert len(fake.calls("POST", "/v1/sessions")) == sessions
+
+
+def test_a_restart_replaces_a_planner_session_that_is_gone(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await app.state.engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, vault.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await app.state.engine.approve(PROJECT, 1, "SPEC")
+            return vault, vault.read_plan().session_id
+
+    vault, planner = asyncio.run(first_run())
+    del fake.sessions[planner]
+
+    async def second_run():
+        async with running(project.parent, fake) as app:
+            await until(lambda: "planning_started" in kinds(app))
+            new = vault.read_plan().session_id
+            worktree = app.state.registry.gits[PROJECT].plan_worktree(1)
+            assert new != planner and fake.sessions[new]["agent_id"] == app.state.omnigent.agent_ids[PLANNER]
+            assert messages(fake, new) == [planner_message(app.state.registry.projects[PROJECT], vault, worktree)]
+
+    asyncio.run(second_run())
+
+
+def test_regenerate_whose_instructions_cannot_be_delivered_leaves_the_document_under_review(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, session_start_attempts=2) as app:
+            engine = app.state.engine
+            vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            specifier = vault.read_spec().session_id
+            await mcp(app, specifier, "spec_submit", SPEC_BODY)
+            fake.script("POST", f"/v1/sessions/{specifier}/events", 503, {"error": {"code": "unavailable", "message": "down"}})
+            with pytest.raises(OmnigentAPIError):
+                await engine.regenerate(PROJECT, 1, "SPEC", "Add retries.")
+            assert vault.read_spec().status == "under_review"  # Approve and Regenerate still apply
+            fake.overrides.clear()
+            await engine.regenerate(PROJECT, 1, "SPEC", "Add retries.")
+            assert vault.read_spec().status == "under_development" and messages(fake, specifier)[-1] == "Add retries."
+
+    asyncio.run(scenario())
+
+
+def test_a_transient_error_while_relaunching_an_offline_runner_does_not_redispatch(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            await to_backlog(app, fake)
+            await assigned(app, "CARD-03")
+            return await assigned(app, "CARD-01")
+
+    generator = asyncio.run(first_run())
+    fake.sessions[generator]["runner_online"] = False
+    fake.script("POST", f"/v1/hosts/{HOST_ID}/runners", 200, {"runner_id": "runner_fixed", "status": "launching"})
+    fake.script("GET", "/v1/runners/runner_fixed/status", 503, {"error": {"code": "unavailable", "message": "busy"}})
+    sessions = len(fake.calls("POST", "/v1/sessions"))
+
+    async def second_run():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            await asyncio.sleep(0.3)
+            fake.overrides.pop(("GET", "/v1/runners/runner_fixed/status"))
+            await until(lambda: len(fake.calls("GET", "/v1/runners/runner_fixed/status")) > 0 and generator in app.state.engine.watcher.watching)
+            await asyncio.sleep(0.3)
+            assert assignments(app, "CARD-01") == []
+
+    asyncio.run(second_run())
+    assert len(fake.calls("POST", "/v1/sessions")) == sessions
+
+
+def test_owed_effects_whose_commit_failed_are_delivered_by_the_tick(project, fake, smtp_sink):
+    async def scenario():
+        async with running(project.parent, fake, *smtp_args(smtp_sink), executing_timeout=0.3, tick_interval=0.1) as app:
+            git = app.state.registry.gits[PROJECT]
+            commit, failures = git.commit_vault, []
+
+            def flaky(plan, name, card_id=None):
+                if name == "card_blocked" and not failures:
+                    failures.append(card_id)
+                    raise GitError("git commit failed: index.lock exists")
+                return commit(plan, name, card_id)
+
+            git.commit_vault = flaky
+            vault = await to_backlog(app, fake)
+            await until(lambda: all(vault.read_card(card).attention == "blocked" for card in ("CARD-01", "CARD-03")))
+            await until(lambda: sorted(c for c in commits(project) if c.endswith("blocked")) == ["PLAN-001: CARD-01 blocked", "PLAN-001: CARD-03 blocked"])
+            await until(lambda: all(vault.read_card(card).pending_effect is None for card in ("CARD-01", "CARD-03")))
+            assert len(failures) == 1
+
+    asyncio.run(scenario())

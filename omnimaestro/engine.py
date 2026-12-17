@@ -231,20 +231,29 @@ class Engine:
         the turn end that may have been missed while Omnimaestro was down.
         """
         for plan in self.registry.index.plans():
-            self._reconcile_plan(plan)
+            await self._reconcile_plan(plan)
         cards = self.registry.index.cards()
         for row in cards:
             if row["column"] in ACTIVE_COLUMNS and row["attention"] != "blocked":
                 await self._reconcile_card(row)
-        for row in cards:  # a Done/blocked transition whose email and commit were cut short
-            if row["column"] == "done" or row["attention"] == "blocked":
-                key = (row["project"], row["plan_number"], row["id"])
-                card = await asyncio.to_thread(self.registry.plan_vault(key[0], key[1]).read_card, key[2])
-                if card.pending_effect:
-                    await self._settle(key, card)
+        await self._settle_owed(cards)
         self._publish_done_plans(cards)
         await self.dispatch()
         self._spawn(self._tick_loop())
+
+    async def _settle_owed(self, cards: list[dict]) -> None:
+        """Deliver the effects a Done/blocked transition still owes (cut short by a stop or a failed commit)."""
+        for row in cards:
+            key = (row["project"], row["plan_number"], row["id"])
+            if (row["column"] != "done" and row["attention"] != "blocked") or self._lock(key).locked():
+                continue
+            async with self._lock(key):
+                card = await asyncio.to_thread(self.registry.plan_vault(key[0], key[1]).read_card, key[2])
+                if card.pending_effect:
+                    try:
+                        await self._settle(key, card)
+                    except GitError as error:
+                        log.warning("%s PLAN-%03d %s: owed %s effects not delivered yet, retried at the next tick: %s", *key, card.pending_effect, error)
 
     def _publish_done_plans(self, cards: list[dict]) -> None:
         """Publish each execution Plan whose cards are all Done (a Plan with `PR.md` returns at once)."""
@@ -267,6 +276,7 @@ class Engine:
         message not applied yet (e.g. after an Omnigent error) and publish the complete Plans still without a PR."""
         await self.dispatch()
         cards = self.registry.index.cards()
+        await self._settle_owed(cards)
         self._publish_done_plans(cards)
         for row in cards:
             key = (row["project"], row["plan_number"], row["id"])
@@ -389,7 +399,9 @@ class Engine:
                     log.info("Relaunched the offline runner of session %s", session)
                     return True
                 await asyncio.sleep(RUNNER_POLL)
-        except OmnigentError as error:
+        except OmnigentAPIError as error:
+            if error.status >= 500:
+                raise  # transient: the caller checks again
             log.warning("Relaunching the runner of session %s failed: %s", session, error)
         return False
 
@@ -420,7 +432,8 @@ class Engine:
         # Written before the first message: the agent's MCP calls are authorized from the files.
         await asyncio.to_thread(vault.write_spec, session_id=session)
         self.watcher.watch(session)
-        await self.client.send_message(session, specifier_message(self._project(project), vault, worktree, title, description))
+        message = specifier_message(self._project(project), vault, worktree, title, description)
+        await self._retrying(f"Briefing specifier {session}", partial(self.client.send_message, session, message))
         return session
 
     async def _start_planning(self, project: str, vault: PlanVault, title: str) -> str:
@@ -428,7 +441,8 @@ class Engine:
         session = await self._start_session(project, agents.PLANNER, worktree, f"{project} {vault.id} PLAN: {title}")
         await asyncio.to_thread(vault.write_plan, session_id=session)  # PLAN.md `under_development`, owned by the planner
         self.watcher.watch(session)
-        await self.client.send_message(session, planner_message(self._project(project), vault, worktree))
+        message = await asyncio.to_thread(planner_message, self._project(project), vault, worktree)
+        await self._retrying(f"Briefing planner {session}", partial(self.client.send_message, session, message))
         self._publish("planning_started", project, vault.number, PLAN, session)
         return session
 
@@ -489,7 +503,12 @@ class Engine:
             return document.session_id
 
         session = await asyncio.to_thread(reopen)
-        await self.client.send_message(session, instructions)
+        try:
+            await self._retrying(f"Sending instructions to {session}", partial(self.client.send_message, session, instructions))
+        except OmnigentError:
+            # Not delivered: back under review, so the user can Approve or Regenerate again.
+            await asyncio.to_thread(vault.write_spec if card == SPEC else vault.write_plan, status="under_review")
+            raise
         self._publish("regenerated", project, number, card, session)
 
     async def reject(self, project: str, number: int) -> None:
@@ -619,19 +638,40 @@ class Engine:
 
     # --- Startup reconciliation -------------------------------------------------
 
-    def _reconcile_plan(self, plan: dict) -> None:
+    async def _reconcile_plan(self, plan: dict) -> None:
         project, number = plan["project"], plan["number"]
         if plan["stage"] == "specification":
             session, label, restart = plan["spec_session_id"], SPEC, self._restart_specifier
+            active = plan["spec_status"] == "under_development"
         elif plan["stage"] == "planning":
             session, label, restart = plan["plan_session_id"], PLAN, self._restart_planner
+            active = plan["plan_status"] in (None, "under_development")
         else:
             return
-        if session:
-            self.watcher.watch(session)
-        else:
+        if not session:
             log.info("%s PLAN-%03d %s has no agent session; starting it", project, number, label)
             self._start_once((project, number, label), partial(restart, project, number))
+            return
+        self.watcher.watch(session)
+        if active:  # the agent is working on the document: it must have its first message, and exist
+            self._start_once((project, number, label), partial(self._brief_document_session, project, number, label, session))
+
+    async def _brief_document_session(self, project: str, number: int, label: str, session: str) -> None:
+        """A specifier/planner stopped before its first message gets it; a gone one is restarted."""
+        vault, worktree = self.registry.plan_vault(project, number), self.registry.gits[project].plan_worktree(number)
+        snapshot = await self._retrying(f"Checking session {session}", partial(self._live, session, worktree))
+        if snapshot is None:
+            log.info("%s PLAN-%03d %s: session %s is gone; starting a new one", project, number, label, session)
+            await (self._restart_specifier if label == SPEC else self._restart_planner)(project, number)
+        elif not _briefed(snapshot):
+            log.info("%s PLAN-%03d %s: session %s never got its first message; sending it", project, number, label, session)
+            spec = await asyncio.to_thread(vault.read_spec)
+            title = spec.title or vault.slug
+            message = (
+                specifier_message(self._project(project), vault, worktree, title, spec.description or title)
+                if label == SPEC else await asyncio.to_thread(planner_message, self._project(project), vault, worktree)
+            )
+            await self._retrying(f"Briefing session {session}", partial(self.client.send_message, session, message))
 
     async def _restart_specifier(self, project: str, number: int) -> None:
         vault = self.registry.plan_vault(project, number)
@@ -998,7 +1038,11 @@ class Engine:
 
         def commit() -> None:
             vault.settle_card(card_id)
-            git.commit_vault(vault, transition, card_id)
+            try:
+                git.commit_vault(vault, transition, card_id)
+            except GitError:
+                vault.settle_card(card_id, transition)  # still owed: the tick tries again
+                raise
 
         await asyncio.to_thread(commit)
 

@@ -510,13 +510,13 @@ class PlanVault:
             self._sync()
             return card
 
-    def settle_card(self, card_id: str) -> Card:
-        """Clear `pending_effect` once its effects are delivered; engine bookkeeping, so allowed in Done too."""
+    def settle_card(self, card_id: str, effect: str | None = None) -> Card:
+        """Set `pending_effect` (None clears it once delivered); engine bookkeeping, so allowed in Done too."""
         with _LOCK:
             path = self.card_path(card_id)
             card = _read_card(path)
-            if card.pending_effect is not None:
-                card.pending_effect = None
+            if card.pending_effect != effect:
+                card.pending_effect = effect
                 _atomic_write(path, _render_card(card))
                 self._sync()
             return card
