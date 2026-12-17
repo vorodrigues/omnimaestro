@@ -41,6 +41,8 @@ def test_a_question_never_unblocks_a_blocked_card_nor_does_a_late_final_json(pro
             vault = await to_backlog(app, fake)
             generator = await assigned(app, "CARD-01")
             await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+            await until(lambda: any(r.json.get("type") == "interrupt" for r in fake.calls("POST", f"/v1/sessions/{generator}/events")))
+            await asyncio.sleep(0.1)  # the block is complete (the session was unwatched)
             engine.watcher.watch(generator)  # its session still talks
             fake.sessions[generator]["pending_elicitations"] = [QUESTION]
             await until(lambda: vault.read_card("CARD-01").question is not None)
@@ -178,7 +180,7 @@ def test_a_failing_approval_commit_is_owed_and_planning_starts_anyway(project, f
             os.chmod(hook, 0o755)
             await engine.approve(PROJECT, 1, "SPEC")  # the Project's hook rejects the commit
             assert "planning_started" in kinds(app) and vault.read_plan().session_id
-            assert (vault.read_spec().status, vault.read_spec().pending_effect) == ("approved", "spec_approved")
+            assert vault.read_spec().status == "approved" and "PLAN-001: SPEC approved" not in commits(project)  # the commit is owed
             hook.unlink()
             await until(lambda: "PLAN-001: SPEC approved" in commits(project))  # the tick delivers the owed commit
             await until(lambda: vault.read_spec().pending_effect is None)
@@ -352,7 +354,7 @@ def test_a_corrupt_card_file_neither_breaks_the_other_cards_nor_the_startup(proj
 # --- N11: the card files are validated at plan_submit ----------------------------------------------
 
 
-def test_a_plan_whose_cards_cannot_be_stored_is_rejected_at_plan_submit(project, fake):
+def test_a_plan_with_mixed_code_fences_decomposes_into_readable_cards(project, fake):
     plan = DAG_PLAN.replace("Depends on:\n\n#### Tasks\n- [ ] Build A", "Depends on:\n\nExample:\n\n```text\n~~~\n```\n\n#### Tasks\n- [ ] Build A", 1)
 
     async def scenario():
