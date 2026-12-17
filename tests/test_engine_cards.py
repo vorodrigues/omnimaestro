@@ -13,10 +13,11 @@ from omnimaestro.agent_context import evaluator_message, generator_message, plan
 from omnimaestro.agents import EVALUATOR, GENERATOR
 from omnimaestro.engine import EngineError, SessionStartError, _set, parse_final_json
 from omnimaestro.omnigent import OmnigentError
+from omnimaestro.omnigent_client import OmnigentAPIError
 from omnimaestro.vault import LogEntry
 from test_gitops import FakePullRequests
 from test_engine import (  # noqa: F401 (fixtures)
-    DESCRIPTION, PROJECT, SPEC_BODY, TITLE, assigned, fake, kinds, mcp, messages, out, project, running, smtp_args, tool, until,
+    DESCRIPTION, PROJECT, SPEC_BODY, TITLE, assigned, assignments, fake, kinds, mcp, messages, out, project, running, smtp_args, tool, until,
 )
 
 DAG_PLAN = """# PLAN — DAG
@@ -996,3 +997,135 @@ def test_a_crash_between_the_done_write_and_its_effects_is_completed_at_restart_
     asyncio.run(third_run())
     assert card_emails(smtp_sink) == [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 done: A"]
     assert commits(project).count("PLAN-001: CARD-01 done") == 1 and vault.read_card("CARD-01").pending_effect is None
+
+
+def fail_next_send(app, fake, agent: str) -> None:
+    """The next message sent to an `agent` session fails once with a 503 (nothing reaches Omnigent)."""
+    client, agent_id = app.state.engine.client, app.state.omnigent.agent_ids[agent]
+    send, armed = client.send_message, [True]
+
+    async def flaky(session, text):
+        if armed[0] and fake.sessions[session]["agent_id"] == agent_id:
+            armed[0] = False
+            raise OmnigentAPIError("POST", f"/v1/sessions/{session}/events", 503, {"error": {"code": "unavailable", "message": "busy"}})
+        return await send(session, text)
+
+    client.send_message = flaky
+
+
+def test_a_transient_error_sending_the_first_message_is_retried_without_blocking(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            fail_next_send(app, fake, GENERATOR)
+            vault = await to_backlog(app, fake)
+            a, c = await assigned(app, "CARD-01"), await assigned(app, "CARD-03")
+            git, target = app.state.registry.gits[PROJECT], app.state.registry.projects[PROJECT]
+            for card, session in (("CARD-01", a), ("CARD-03", c)):
+                assert messages(fake, session) == [generator_message(target, vault, card, git.card_worktree(1, card))]
+            assert "card_blocked" not in kinds(app) and all(vault.read_card(card).attention == "none" for card in ("CARD-01", "CARD-03"))
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+
+    asyncio.run(scenario())
+
+
+def test_a_transient_error_sending_the_rejection_is_retried_without_blocking(project, fake):
+    async def scenario():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+            fail_next_send(app, fake, GENERATOR)
+            await evaluate(app, fake, vault, "CARD-01", "rejected")
+            await until(lambda: vault.read_card("CARD-01").pending_message is None and vault.read_card("CARD-01").column == "executing")
+            card = vault.read_card("CARD-01")
+            assert (card.attention, card.iteration) == ("none", 1) and "card_blocked" not in kinds(app)
+            assert len(messages(fake, generator)) == 2 and messages(fake, generator)[-1].startswith("# Omnimaestro: CARD-01 rejected")
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator", 2)
+
+    asyncio.run(scenario())
+
+
+def test_the_tick_delivers_an_owed_message_once_omnigent_recovers_from_a_long_outage(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+            await evaluate(app, fake, vault, "CARD-01", "rejected")
+            await until(lambda: len(messages(fake, generator)) == 2)
+            return vault, generator, messages(fake, generator)[-1]
+
+    vault, generator, rejection = asyncio.run(first_run())
+    vault.update_card("CARD-01", _set(pending_message=rejection))  # stopped before the rejection was sent
+    session = fake.sessions[generator]
+    session["items"], session["status"] = session["items"][:-1], "idle"
+    fake.script("GET", f"/v1/sessions/{generator}", 503, {"error": {"code": "unavailable", "message": "down"}})
+    sent = len(messages(fake, generator))
+
+    async def second_run():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            await asyncio.sleep(0.6)  # longer than the startup re-checks
+            assert len(messages(fake, generator)) == sent
+            fake.overrides.clear()
+            await until(lambda: vault.read_card("CARD-01").pending_message is None)
+            assert messages(fake, generator)[sent:] == [rejection]
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")
+
+    asyncio.run(second_run())
+
+
+def test_the_tick_redispatches_a_card_whose_session_is_gone_after_an_outage_once(project, fake):
+    async def first_run():
+        async with running(project.parent, fake) as app:
+            await to_backlog(app, fake)
+            await assigned(app, "CARD-03")
+            return await assigned(app, "CARD-01")
+
+    generator = asyncio.run(first_run())
+    del fake.sessions[generator]  # Omnigent comes back without it
+    fake.script("GET", f"/v1/sessions/{generator}", 503, {"error": {"code": "unavailable", "message": "down"}})
+
+    async def second_run():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            await asyncio.sleep(0.6)
+            assert assignments(app, "CARD-01") == []
+            fake.overrides.clear()
+            new = await assigned(app, "CARD-01")
+            await asyncio.sleep(0.4)
+            assert new != generator and assignments(app, "CARD-01") == [new]
+
+    asyncio.run(second_run())
+
+
+def test_the_tick_redispatches_a_card_whose_session_was_deleted_at_runtime_once(project, fake):
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            del fake.sessions[generator]
+            new = await assigned(app, "CARD-01", n=2)
+            await asyncio.sleep(0.4)
+            assert new != generator and assignments(app, "CARD-01") == [generator, new]
+            worktree = app.state.registry.gits[PROJECT].card_worktree(1, "CARD-01")
+            assert messages(fake, new) == [generator_message(app.state.registry.projects[PROJECT], vault, "CARD-01", worktree)]
+
+    asyncio.run(scenario())
+
+
+def test_the_tick_publishes_a_plan_whose_publish_retries_were_exhausted(project, fake):
+    remote, prs = project.parent.parent / "remote.git", FakePullRequests()
+
+    async def scenario():
+        async with running(project.parent, fake, prs=prs, tick_interval=0.5) as app:
+            await all_done_without_remote(app, fake, remote)
+            await until(lambda: 5 in [e.data["attempt"] for e in app.state.published if e.kind == "plan_publish_failed"])
+            remote.with_suffix(".off").rename(remote)
+            await until(lambda: "plan_published" in kinds(app))
+
+    asyncio.run(scenario())
+    assert_published_once(project, remote, prs)

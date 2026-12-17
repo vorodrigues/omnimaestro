@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Protocol
 
 from omnimaestro.projects import Project
+from omnimaestro.vault import _LOCK as VAULT_LOCK
 from omnimaestro.vault import VAULT_DIR, PlanVault, default_branch
 
 FALLBACK_IDENTITY = {"user.name": "Omnimaestro", "user.email": "omnimaestro@localhost"}
@@ -181,7 +182,8 @@ class ProjectGit:
         if not plan.path.resolve().is_relative_to(worktree):
             raise GitError(f"{plan.id}: {plan.path} is not in the Plan worktree {worktree}")
         relative = plan.path.resolve().relative_to(worktree).as_posix()
-        with _LOCK:
+        # No vault write (atomic temp file + replace) may run while git stages the vault. Lock order: vault, then git.
+        with VAULT_LOCK, _LOCK:
             _run(worktree, "add", "--all", "--", relative)
             if _run(worktree, "diff", "--cached", "--quiet", "--", relative, check=False).returncode == 0:
                 return None

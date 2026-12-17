@@ -1,6 +1,8 @@
 import json
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -247,6 +249,28 @@ def test_each_transition_adds_exactly_one_commit_with_only_the_plan_vault(projec
     ]
     assert out(plan_worktree, "status", "--porcelain") == "M code.txt\n?? scratch.txt"
     assert pgit.commit_vault(plan, "card_done", "CARD-01") is None  # nothing changed: no empty commit
+
+
+def test_card_writes_during_vault_commits_never_break_the_commit(pgit, plan):
+    """Atomic card writes (temp file + replace in the cards dir) run concurrently with `git add` of the Plan vault."""
+    approve(plan, pgit)
+    stop, writes = threading.Event(), []
+
+    def hammer():
+        while not stop.is_set():
+            plan.update_card("CARD-01", lambda card: setattr(card, "iteration", len(writes) % 3))
+            writes.append(1)
+            time.sleep(0.001)
+
+    thread = threading.Thread(target=hammer)
+    thread.start()
+    try:
+        for _ in range(80):
+            pgit.commit_vault(plan, "card_merged", "CARD-01")  # raised GitError ("unable to stat ...") on a vanished temp file
+    finally:
+        stop.set()
+        thread.join()
+    assert len(writes) > 80
 
 
 def test_invalid_transitions_are_rejected(pgit, plan):
