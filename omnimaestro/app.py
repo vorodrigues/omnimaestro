@@ -35,6 +35,7 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
         # A long-lived client on the server's loop.
         client = OmnigentClient(config.omnigent_url)
         app.state.engine = Engine(app.state.registry, app.state.events, app.state.notifier, client, setup, tools.owners, app.state.config)
+        app.state.unsubscribe_notifier()  # the engine delivers the SPEC/PLAN submitted emails (owed until sent)
         await app.state.engine.start()
         try:
             yield
@@ -52,7 +53,7 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
     app.state.registry.rebuild_index()
     app.state.events = EventBus()
     app.state.notifier = Notifier.from_config(config)
-    app.state.events.subscribe(partial(app.state.notifier.on_event, app.state.registry))
+    app.state.unsubscribe_notifier = app.state.events.subscribe(partial(app.state.notifier.on_event, app.state.registry))
     tools = OmnimaestroTools(app.state.registry, app.state.events)
     app.include_router(mcp_router(tools))
 

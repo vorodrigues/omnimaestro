@@ -13,7 +13,7 @@ from omnimaestro.vault import PlanVault, VaultError, _read_card
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = """
 CREATE TABLE projects (name TEXT PRIMARY KEY);
 CREATE TABLE plans (
@@ -21,13 +21,14 @@ CREATE TABLE plans (
     stage TEXT NOT NULL,
     spec_status TEXT NOT NULL, spec_session_id TEXT, spec_updated_at TEXT NOT NULL,
     plan_status TEXT, plan_session_id TEXT, plan_updated_at TEXT,
-    title TEXT, spec_attention TEXT NOT NULL, plan_attention TEXT,
+    title TEXT, spec_attention TEXT NOT NULL, plan_attention TEXT, owed INTEGER NOT NULL,
     PRIMARY KEY (project, number)
 );
 CREATE TABLE cards (
     project TEXT NOT NULL, plan_number INTEGER NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, path TEXT NOT NULL,
     "column" TEXT NOT NULL, attention TEXT NOT NULL, depends_on TEXT NOT NULL, iteration INTEGER NOT NULL,
     branch TEXT, generator_session_id TEXT, evaluator_session_ids TEXT NOT NULL, updated_at TEXT NOT NULL,
+    awaiting_slot INTEGER NOT NULL, interrupt_owed INTEGER NOT NULL, owed INTEGER NOT NULL,
     PRIMARY KEY (project, plan_number, id)
 );
 """
@@ -91,11 +92,12 @@ class Index:
             self._skip(str(plan_path), error)
             return
         self._conn.execute(
-            "INSERT INTO plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (project, plan.number, plan.id, plan.slug, str(plan.path), stage,
              spec.status, spec.session_id, spec.updated_at,
              doc and doc.status, doc and doc.session_id, doc and doc.updated_at,
-             spec.title, spec.attention, doc and doc.attention),
+             spec.title, spec.attention, doc and doc.attention,
+             int(any(d is not None and (d.pending_effect or d.pending_email) for d in (spec, doc)))),
         )
         for card_path in sorted(plan.cards_dir.glob("CARD-*.md")) if plan.cards_dir.is_dir() else []:
             try:
@@ -104,9 +106,10 @@ class Index:
                 self._skip(str(card_path), error)
                 continue
             self._conn.execute(
-                "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project, plan.number, card.id, card.title, str(card_path), card.column, card.attention, json.dumps(card.depends_on),
-                 card.iteration, card.branch, card.generator_session_id, json.dumps(card.evaluator_session_ids), card.updated_at),
+                 card.iteration, card.branch, card.generator_session_id, json.dumps(card.evaluator_session_ids), card.updated_at,
+                 int(card.awaiting_slot), int(card.pending_interrupt is not None), int(card.pending_effect is not None)),
             )
 
     def _skip(self, path: str, error: Exception) -> None:

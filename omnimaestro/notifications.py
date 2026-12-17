@@ -199,7 +199,10 @@ class Notifier:
         return self._dispatch(lambda: render_card_blocked(self.base_url, project, plan, card, reason))
 
     def on_event(self, registry: Registry, event: Event) -> None:
-        """EventBus subscriber: SPEC/PLAN submitted through the MCP tools are notified with the stored document."""
+        """EventBus subscriber: SPEC/PLAN submitted through the MCP tools are notified with the stored document.
+
+        Used without an engine; with one, the engine delivers these emails (owed until actually sent).
+        """
         if not self.channels or event.kind not in ("spec_submitted", "plan_submitted"):
             return
         vault = registry.plan_vault(event.project, event.plan)
@@ -224,6 +227,8 @@ class Notifier:
         return self._executor.submit(self._send, notification)
 
     def _send(self, notification: Notification) -> None:
+        """Send on every channel; raises (into the returned Future) when a channel failed, so the caller can keep it owed."""
+        failed = None
         for channel in self.channels:
             for attempt in range(1, SEND_ATTEMPTS + 1):
                 try:
@@ -232,9 +237,13 @@ class Notifier:
                 except (OSError, smtplib.SMTPException) as error:  # transient SMTP/network failures are retried
                     if attempt == SEND_ATTEMPTS:
                         log.exception("Notification %r failed on %s", notification.subject, type(channel).__name__)
+                        failed = error
                     else:
                         log.warning("Notification %r failed on %s (attempt %d of %d): %s", notification.subject, type(channel).__name__, attempt, SEND_ATTEMPTS, error)
                         time.sleep(SEND_RETRY_DELAY * attempt)
-                except Exception:
+                except Exception as error:
                     log.exception("Notification %r failed on %s", notification.subject, type(channel).__name__)
+                    failed = error
                     break
+        if failed is not None:
+            raise failed

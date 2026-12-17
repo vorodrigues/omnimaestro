@@ -221,8 +221,17 @@ class ProjectGit:
     def publish_plan(self, number: int, title: str, body: str) -> str:
         """Push the Plan branch to `origin` and open its PR against the default branch, unless one is open. Returns the PR URL."""
         worktree, branch = self.plan_worktree(number), plan_branch(number)
-        _run(worktree, "push", "--set-upstream", "origin", branch)
+        self.push_plan(number)
         return self.prs.find_open(worktree, branch) or self.prs.create(worktree, branch, default_branch(self.project_dir), title, body)
+
+    def push_plan(self, number: int) -> None:
+        _run(self.plan_worktree(number), "push", "--set-upstream", "origin", plan_branch(number))
+
+    def plan_unpushed(self, number: int) -> bool:
+        """The local Plan branch has commits its `origin` counterpart (as last pushed) does not."""
+        branch = plan_branch(number)
+        ahead = _run(self.plan_worktree(number), "rev-list", "--count", f"origin/{branch}..{branch}", check=False)
+        return ahead.returncode != 0 or int(ahead.stdout.strip() or 0) > 0
 
     def reject_plan(self, plan: PlanVault) -> None:
         """Remove the Plan's and its cards' worktrees, their local branches and the Plan folder; drop it from the index (idempotent)."""

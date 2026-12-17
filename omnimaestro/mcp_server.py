@@ -7,6 +7,7 @@ for local use) and writes only through the vault layer; invalid calls change no 
 from __future__ import annotations
 
 import json
+import secrets
 from dataclasses import dataclass
 from importlib.metadata import version
 from urllib.parse import urlsplit
@@ -189,11 +190,11 @@ class OmnimaestroTools:
     # --- Tools: each returns (result text, event data) ---------------------------
 
     def _spec_submit(self, vault: PlanVault, content: str) -> tuple[str, dict]:
-        vault.write_spec(body=content, status="under_review")
+        vault.write_spec(body=content, status="under_review", pending_email=f"spec_submitted:{secrets.token_hex(4)}")  # owed until sent
         return f"SPEC stored for {vault.id}; it is now under review by the user.", {}
 
     def _plan_submit(self, vault: PlanVault, content: str) -> tuple[str, dict]:
-        vault.write_plan(body=content, status="under_review")
+        vault.write_plan(body=content, status="under_review", pending_email=f"plan_submitted:{secrets.token_hex(4)}")
         return f"PLAN stored for {vault.id}; it is now under review by the user.", {}
 
     def _card_check_task(self, vault: PlanVault, card_id: str, task_id: str) -> tuple[str, dict]:

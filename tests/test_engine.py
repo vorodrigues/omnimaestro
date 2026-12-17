@@ -116,7 +116,7 @@ async def until(predicate, timeout: float = 10.0) -> None:
 
 
 def messages(fake: FakeOmnigent, session: str) -> list[str]:
-    return [r.json["data"]["content"][0]["text"] for r in fake.calls("POST", f"/v1/sessions/{session}/events")]
+    return [r.json["data"]["content"][0]["text"] for r in fake.calls("POST", f"/v1/sessions/{session}/events") if r.json.get("type") == "message"]
 
 
 def kinds(app) -> list[str]:

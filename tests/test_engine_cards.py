@@ -991,7 +991,8 @@ def test_a_crash_between_the_done_write_and_its_effects_is_completed_at_restart_
         async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
             await until(lambda: card_emails(smtp_sink) == [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 done: A"])
             await until(lambda: "PLAN-001: CARD-01 done" in commits(project))
-            await assigned(app, "CARD-02")  # its dependency is Done
+            # Its dependency is Done (B may already have started before the crash: the owed effects never hold the dispatch).
+            await until(lambda: vault.read_card("CARD-02").column == "executing" and vault.read_card("CARD-02").generator_session_id)
 
     asyncio.run(restart())
 

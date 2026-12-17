@@ -261,11 +261,12 @@ def test_smtp_channel_applies_starttls_and_login(monkeypatch):
     assert calls == [("connect", "smtp.example.com", 587), ("starttls",), ("login", "maestro", "s3cret"), ("send", "me@example.com"), ("quit",)]
 
 
-def test_a_failing_send_is_logged_and_never_raises(caplog):
+def test_a_failing_send_is_logged_never_raises_and_its_future_reports_the_failure(caplog):
     unreachable = SmtpConfig("127.0.0.1", free_port(), None, None, "omnimaestro@example.com", "me@example.com", starttls=False)
     notifier = Notifier(BASE_URL, [SmtpChannel(unreachable)])
 
-    assert notifier.card_done("alpha", 1, done_card()).result(timeout=10) is None
+    future = notifier.card_done("alpha", 1, done_card())  # the call itself never raises
+    assert isinstance(future.exception(timeout=10), OSError)  # so the engine keeps the email owed
     notifier.close()
 
     assert any("CARD-02 done" in record.getMessage() and record.exc_info for record in caplog.records)
