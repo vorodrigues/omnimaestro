@@ -60,6 +60,7 @@ class FakeOmnigent:
         self.overrides: dict[tuple[str, str], tuple[int, object]] = {}
         self.streams: dict[str, str] = {}
         self.once: dict[str, list[str]] = {}
+        self.once_lock = threading.Lock()  # reply() (test thread) and stream connections (server threads)
         self.hosts = [{"host_id": HOST_ID, "name": "fake", "owner": "local", "status": "online", "configured_harnesses": {"native-claude": True}}]
         self.agents: dict[str, dict] = {}
         self.agent_digests: dict[str, str] = {}
@@ -77,7 +78,8 @@ class FakeOmnigent:
         session = self.sessions[session_id]
         session["items"] = [*session.get("items", []), item]
         session["status"] = "idle"
-        self.once.setdefault(session_id, []).append(sse("session.status", {"status": "idle", "response_id": "resp_claude_" + uuid.uuid4().hex}))
+        with self.once_lock:
+            self.once.setdefault(session_id, []).append(sse("session.status", {"status": "idle", "response_id": "resp_claude_" + uuid.uuid4().hex}))
 
     def calls(self, method: str | None = None, path: str | None = None) -> list[Recorded]:
         return [r for r in self.requests if (method is None or r.method == method) and (path is None or r.path == path)]
@@ -190,7 +192,8 @@ def make_handler(fake: FakeOmnigent):
             parts = url.path.strip("/").split("/")
             # A session's stream replays its scripted body (none by default) and ends.
             if self.command == "GET" and parts[:2] == ["v1", "sessions"] and parts[3:] == ["stream"] and (parts[2] in fake.streams or parts[2] in fake.sessions):
-                once = "".join(fake.once.pop(parts[2], []))
+                with fake.once_lock:
+                    once = "".join(fake.once.pop(parts[2], []))
                 self._send(200, (fake.streams.get(parts[2], "") + once + "data: [DONE]\n\n").encode(), "text/event-stream")
                 return
             status, payload = fake.handle(request)
