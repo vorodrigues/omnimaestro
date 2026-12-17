@@ -162,6 +162,20 @@ def render_card_blocked(base_url: str, project: str, plan: int, card: Card, reas
     return Notification(f"{SUBJECT_PREFIX} {target} blocked: {card.title}", "\n".join(lines) + "\n", link)
 
 
+def render_plan_blocked(base_url: str, project: str, plan: int, reason: str) -> Notification:
+    """The planner never submitted a valid PLAN: Regenerate with instructions resumes it."""
+    link = card_url(base_url, project, plan, "PLAN")
+    target = _target(project, plan, "PLAN")
+    lines = [
+        f"{target} is blocked: Regenerate it in Omnimaestro with instructions for the planner.",
+        f"Open the card in Omnimaestro: {link}",
+        "",
+        "Block reason",
+        reason.strip(),
+    ]
+    return Notification(f"{SUBJECT_PREFIX} {target} blocked", "\n".join(lines) + "\n", link)
+
+
 # --- Notifier -----------------------------------------------------------------
 
 
@@ -210,6 +224,19 @@ class Notifier:
             self.spec_submitted(event.project, event.plan, vault.read_spec())
         else:
             self.plan_submitted(event.project, event.plan, vault.read_plan())
+
+    def send_now(self, notification: Notification) -> None:
+        """One attempt on every channel, in the caller's thread; raises when a channel failed (the engine keeps the
+        email owed and retries it with backoff)."""
+        failed = None
+        for channel in self.channels:
+            try:
+                channel.send(notification)
+            except Exception as error:
+                log.warning("Notification %r failed on %s: %s", notification.subject, type(channel).__name__, error)
+                failed = error
+        if failed is not None:
+            raise failed
 
     def close(self) -> None:
         """Wait for the pending sends (graceful shutdown)."""

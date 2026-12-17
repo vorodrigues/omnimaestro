@@ -1,0 +1,1038 @@
+"""The engine authority (SPEC-1-1 "Modelo de execução do motor"): one task, one inbox, decisions without waiting.
+
+The authority is the only writer of the domain state (`plans/`). It takes one message at a time from its FIFO inbox
+(user actions, MCP tool calls, ticks, SSE hints, effect results), applies it with local file reads and atomic vault
+writes only, and emits effects. Executors run the effects (Omnigent, git, SMTP) concurrently and post their results
+back to the inbox; a result emitted for an older `gen` of its target is discarded.
+
+Durable state is the files. Every effect a transition requires is written in the same write as the transition, as an
+owed effect (`owed`: message, email, commit), and stays owed until its result confirms it; each type is retried with
+backoff on its own, so one never holds another. Derived effects (starting a session, observing one, delivering a held
+answer, finishing a Reject) are re-derived from the files at every reconciliation. In memory only: effects in flight,
+backoff timers, agent-slot leases and the Plans being rejected (re-read from their `REJECTING` marker at startup).
+
+After every message the authority reconciles the desired state (files) with what runs, and at every tick (and SSE
+hint) it also reads the observed sessions again: turn ends come from the snapshot, never from the stream.
+
+Agent slots (`max_concurrent_agents`): a slot is held by each document worked on by its agent (`under_development`,
+with a session, no pending question, no held answer, not blocked), each active unblocked card, each unreadable vault
+file and each lease (a session start in flight or waiting for its retry, a held answer being delivered, the
+replacement of a lost session). New sessions and held answers wait for a free slot: held answers first, then by
+Plan age (`created_at`), the document before the cards. Messages to an existing session are never gated.
+
+Events (EventBus `kind`, data): plan_created (title); session_started (role); spec_submitted, plan_submitted;
+spec_approved; plan_approved (cards); regenerated; question_asked, question_answered, question_resolved
+(elicitation_id); answer_delivered (elicitation_id, as_message); planner_reprompted (attempt); plan_blocked (reason);
+session_gone; email_dropped (kind); plan_rejected (sessions); task_checked (task_id), criterion_set (criterion_id,
+result), card_submitted (summary, iteration).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from omnimaestro import agents
+from omnimaestro.agent_context import answer_message, planner_message, planner_reprompt_message, specifier_message
+from omnimaestro.agents import OmnigentSetup
+from omnimaestro.config import Config
+from omnimaestro.core.executors import Executors
+from omnimaestro.core.hints import HintListener
+from omnimaestro.core.model import (
+    PLAN, SPEC, Archive, Chat, Command, Commit, DeliverAnswer, Done, Effect, Hint, Key, Message, Observation, Observe, PlanKey, PrepareMessage,
+    PreparePlan, RejectPlan, SendEmail, SendMessage, StartSession, Tick, ToolCall, Wake,
+)
+from omnimaestro.events import Event, EventBus
+from omnimaestro.gitops import GitError
+from omnimaestro.mcp_server import TOOL_RULES, OmnimaestroTools, Owner, ToolError, _text_result
+from omnimaestro.notifications import Notification, Notifier, render_document_submitted, render_plan_blocked, render_question
+from omnimaestro.omnigent_client import Delivery, OmnigentAPIError, OmnigentClient, Outgoing, new_stable_id
+from omnimaestro.registry import Registry
+from omnimaestro.vault import (
+    ANSWER_ACTIONS, Document, FrozenFileError, HeldAnswer, OwedEffect, PlanValidationError, PlanVault, VaultError, now, slugify,
+)
+
+log = logging.getLogger(__name__)
+
+MAX_REPROMPTS = 2  # planner turns ended without a valid plan_submit that are re-prompted before the PLAN is blocked
+REJECTING = "REJECTING"  # marker file of a Reject in progress, in the Plan folder
+MCP_TIMEOUT = 30.0  # seconds an MCP call waits for the authority (tools are idempotent: the agent calls again)
+ACTIVE_COLUMNS = ("executing", "reviewing")
+ROLES = {SPEC: ("specifier", agents.SPECIFIER), PLAN: ("planner", agents.PLANNER)}
+DEFERRED = object()  # a command whose reply comes with its effect's result
+ALL = object()  # observe every session
+
+
+class EngineError(Exception):
+    """Action refused by the engine rules; nothing was changed."""
+
+
+@dataclass
+class Backoff:
+    attempts: int
+    next_at: float
+    first_failed: float
+
+
+@dataclass
+class PlanView:
+    """One Plan as its files say, read at the start of a reconciliation."""
+
+    project: str
+    number: int
+    vault: PlanVault
+    stage: str
+    spec: Document
+    plan: Document | None
+
+    @property
+    def key(self) -> PlanKey:
+        return self.project, self.number
+
+    @property
+    def label(self) -> str | None:
+        """The document of the current stage: SPEC in Specification, PLAN in Planning, none in execution."""
+        return {"specification": SPEC, "planning": PLAN}.get(self.stage)
+
+    def document(self, label: str) -> Document | None:
+        return self.spec if label == SPEC else self.plan
+
+    @property
+    def age(self) -> str:
+        return self.spec.created_at or self.spec.updated_at
+
+
+def _occupies(document: Document | None) -> bool:
+    """The active document's agent is working: it holds an agent slot."""
+    return document is not None and document.status == "under_development" and bool(document.session_id) and document.attention == "none" and not document.held_answers
+
+
+def _wants_session(document: Document | None) -> bool:
+    return document is not None and document.status == "under_development" and not document.session_id and document.attention != "blocked"
+
+
+def _questions(params: dict) -> list[dict]:
+    """AskUserQuestion questions; empty for other elicitations (tool approvals: Allow = accept, Deny = decline)."""
+    return (params.get("ask_user_question") or {}).get("questions") or []
+
+
+def _answered(value) -> bool:
+    values = value if isinstance(value, list) else [value]
+    return bool(values) and all(isinstance(v, str) and v.strip() for v in values)
+
+
+def _question_text(params: dict) -> str:
+    return "\n".join(filter(None, [params.get("message") or "", *(q.get("question", "") for q in _questions(params))]))
+
+
+def _pending(document: Document) -> list[dict]:
+    return [q for q in [document.question, *document.queued_questions] if q]
+
+
+def _set_questions(document: Document, questions: list[dict]) -> None:
+    """The first question is the current one (`attention: question`), the others wait; a blocked PLAN stays blocked."""
+    document.question, document.queued_questions = (questions[0] if questions else None), questions[1:]
+    if document.attention != "blocked":
+        document.attention = "question" if questions else "none"
+
+
+def _owe(effect_type: str, gen: int, **data) -> OwedEffect:
+    effect_id = new_stable_id() if effect_type == "message" else f"{effect_type}-{secrets.token_hex(6)}"
+    return OwedEffect(effect_type, effect_id, gen, data)
+
+
+def _require_review(label: str, document: Document | None, expected_updated_at: str | None, *, blocked_ok: bool = False) -> Document:
+    reviewable = document is not None and (document.status == "under_review" or (blocked_ok and document.attention == "blocked"))
+    if not reviewable:
+        status = document.status if document else "not written yet"
+        raise EngineError(f"The {label} is {status}; Approve and Regenerate apply only to a {label} under review")
+    if expected_updated_at is not None and document.updated_at != expected_updated_at:
+        raise EngineError(f"The {label} changed since it was opened (updated at {document.updated_at}); review it again")
+    return document
+
+
+class Engine:
+    """Public API (every action returns after its validation and intent write, before any effect): create_plan,
+    approve, regenerate, reject, chat, answer, retry; tool_call for the MCP server; active_sessions for the UI."""
+
+    def __init__(
+        self, registry: Registry, events: EventBus, notifier: Notifier, client: OmnigentClient, setup: OmnigentSetup, config: Config,
+        tools: OmnimaestroTools, *, reconnect_delay: float = 1.0,
+    ):
+        self.registry = registry
+        self.events = events
+        self.notifier = notifier
+        self.client = client
+        self.setup = setup
+        self.config = config
+        self.tools = tools
+        self.executors = Executors(registry, client, setup, notifier)
+        self.hints = HintListener(client, self._hint, reconnect_delay=reconnect_delay)
+        self.inbox: asyncio.Queue[Message] = asyncio.Queue()
+        self.inflight: dict[str, Effect] = {}
+        self.backoff: dict[str, Backoff] = {}
+        self.leases: dict[Key, str] = {}  # target -> why it holds an agent slot (start | answer | replacement)
+        self.rejecting: set[PlanKey] = set()
+        self.on_step: Callable[[Message], None] | None = None  # observer of each applied message (tests)
+        self._hinted: set[str] = set()
+        self._tasks: set[asyncio.Task] = set()
+        self._authority: asyncio.Task | None = None
+        self._ticker: asyncio.Task | None = None
+
+    # --- Lifecycle ----------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Start the authority and the tick; the first tick is the startup reconciliation (in the background)."""
+        if self._authority is None:
+            self._loop = asyncio.get_running_loop()
+            self._authority = asyncio.create_task(self._run(), name="engine-authority")
+            self._ticker = asyncio.create_task(self._tick(), name="engine-tick")
+
+    async def close(self) -> None:
+        tasks = [task for task in (self._authority, self._ticker, *self._tasks) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.hints.close()
+        while not self.inbox.empty():
+            message = self.inbox.get_nowait()
+            if isinstance(message, (Command, ToolCall)) and not message.reply.done():
+                message.reply.set_exception(EngineError("The engine stopped"))
+        self._authority = self._ticker = None
+
+    async def _tick(self) -> None:
+        while True:
+            self.inbox.put_nowait(Tick())
+            await asyncio.sleep(self.config.tick_interval)
+
+    def _hint(self, session_id: str) -> None:
+        if session_id not in self._hinted and f"observe:{session_id}" not in self.inflight:
+            self._hinted.add(session_id)
+            self.inbox.put_nowait(Hint(session_id))
+
+    # --- Public API -----------------------------------------------------------------
+
+    async def _command(self, name: str, **args):
+        reply = asyncio.get_running_loop().create_future()
+        self.inbox.put_nowait(Command(name, args, reply))
+        return await reply
+
+    async def create_plan(self, project: str, title: str, description: str) -> PlanVault:
+        """Branch, Plan worktree and SPEC.md (`under_development`); returns once SPEC.md is written. The specifier
+        session starts when an agent slot is free, with the description as its first message."""
+        return await self._command("create_plan", project=project, title=title, description=description)
+
+    async def approve(self, project: str, number: int, card: str, edits: str | None = None, *, expected_updated_at: str | None = None) -> None:
+        """Save the edits (empty = none) and freeze the document, its commit owed: SPEC -> Planning (the planner starts
+        when a slot is free), PLAN -> cards in Backlog. Refused unless under review and, given `expected_updated_at`,
+        unchanged since the user saw it; PlanValidationError for edits that break the PLAN."""
+        return await self._command("approve", project=project, number=number, card=card, edits=edits, expected_updated_at=expected_updated_at)
+
+    async def regenerate(
+        self, project: str, number: int, card: str, instructions: str, edits: str | None = None, *, expected_updated_at: str | None = None,
+    ) -> None:
+        """Save the edits, set the status back to `under_development` and owe exactly `instructions` to the responsible
+        session. Refused without instructions. Also resumes a blocked PLAN."""
+        return await self._command(
+            "regenerate", project=project, number=number, card=card, instructions=instructions, edits=edits, expected_updated_at=expected_updated_at,
+        )
+
+    async def reject(self, project: str, number: int) -> None:
+        """Mark the Plan as being rejected (`REJECTING`); its sessions are archived and its files, worktrees and branches
+        removed in the background (`plan_rejected` when done; finished at startup if interrupted)."""
+        return await self._command("reject", project=project, number=number)
+
+    async def chat(self, project: str, number: int, card: str, text: str) -> str:
+        """Send `text` to the card's current session (not owed, never gated); returns the session id once sent."""
+        return await self._command("chat", project=project, number=number, card=card, text=text)
+
+    async def answer(
+        self, project: str, number: int, card: str, content: dict | None = None, *, action: str = "accept", elicitation_id: str | None = None,
+    ) -> None:
+        """Record the user's answer to a pending question (the current one unless `elicitation_id` names another) and
+        clear it; the answer is held until an agent slot is free, then delivered (as a message if the question expired).
+
+        AskUserQuestion: `content` maps every question text to a label or free text (a list when multiSelect).
+        Other elicitations (tool approvals): `action` accept (Allow) or decline (Deny), no content.
+        """
+        return await self._command("answer", project=project, number=number, card=card, content=content, action=action, elicitation_id=elicitation_id)
+
+    async def retry(self, project: str, number: int, card: str, instructions: str | None = None) -> None:
+        return await self._command("retry", project=project, number=number, card=card, instructions=instructions)
+
+    async def tool_call(self, session_id: str | None, name: str, arguments: dict) -> dict:
+        """An MCP tools/call, applied by the authority; returns the MCP CallToolResult."""
+        reply = asyncio.get_running_loop().create_future()
+        self.inbox.put_nowait(ToolCall(session_id, name, arguments, reply))
+        try:
+            return await asyncio.wait_for(asyncio.shield(reply), MCP_TIMEOUT)
+        except TimeoutError:
+            return _text_result("Omnimaestro is busy; call the tool again with the same arguments.", error=True)
+
+    def active_sessions(self) -> int:
+        """Agent slots in use (see the module docstring)."""
+        views, unreadable = self._views()
+        return self._in_use(views, unreadable)
+
+    # --- Authority ------------------------------------------------------------------
+
+    async def _run(self) -> None:
+        while True:
+            message = await self.inbox.get()
+            try:
+                observe = self._step(message)
+            except Exception:
+                log.exception("Engine: applying %s failed", type(message).__name__)
+                observe = None
+            try:
+                self._reconcile(observe)
+            except Exception:
+                log.exception("Engine: reconciliation failed; the next message or tick reconciles again")
+            if self.on_step is not None:
+                self.on_step(message)
+
+    def _step(self, message: Message):
+        """Apply one message; returns the sessions to observe in the following reconciliation."""
+        if isinstance(message, Tick):
+            return ALL
+        if isinstance(message, Hint):
+            self._hinted.discard(message.session_id)
+            return {message.session_id}
+        if isinstance(message, Command):
+            self._answer(message.reply, lambda: getattr(self, f"_cmd_{message.name}")(message.reply, **message.args))
+        elif isinstance(message, ToolCall):
+            self._answer(message.reply, lambda: self._tool(message.session_id, message.name, message.arguments))
+        elif isinstance(message, Done):
+            self.inflight.pop(message.effect.id, None)
+            getattr(self, f"_done_{type(message.effect).__name__}")(message.effect, message.result, message.error)
+        return None
+
+    @staticmethod
+    def _answer(reply: asyncio.Future, apply: Callable[[], Any]) -> None:
+        try:
+            result = apply()
+        except (EngineError, VaultError, PlanValidationError, GitError) as error:
+            if not reply.done():
+                reply.set_exception(error)
+            return
+        except Exception as error:
+            log.exception("Engine: an action failed")
+            if not reply.done():
+                reply.set_exception(error)
+            return
+        if result is not DEFERRED and not reply.done():
+            reply.set_result(result)
+
+    def _emit(self, effect: Effect) -> bool:
+        if effect.id in self.inflight:
+            return False
+        self.inflight[effect.id] = effect
+        task = asyncio.create_task(self._execute(effect), name=effect.id)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return True
+
+    async def _execute(self, effect: Effect) -> None:
+        try:
+            result = await self.executors.run(effect)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.inbox.put_nowait(Done(effect, error=error))
+            return
+        self.inbox.put_nowait(Done(effect, result))
+
+    def _publish(self, kind: str, key: Key | PlanKey, session: str | None = None, **data) -> None:
+        self.events.publish(Event(kind, key[0], key[1], key[2] if len(key) > 2 else None, session, data))
+
+    # --- Backoff --------------------------------------------------------------------
+
+    def _due(self, effect_id: str) -> bool:
+        backoff = self.backoff.get(effect_id)
+        return backoff is None or self._loop.time() >= backoff.next_at
+
+    def _retry_later(self, effect_id: str, what: str, error: object) -> Backoff:
+        """Count a failed attempt and wake the authority when the next one is due: min(base * factor^(n-1), max)."""
+        config, current = self.config, self._loop.time()
+        backoff = self.backoff.get(effect_id) or Backoff(0, current, current)
+        backoff.attempts += 1
+        delay = min(config.session_start_base_delay * config.session_start_backoff_factor ** (backoff.attempts - 1), config.session_start_max_delay)
+        backoff.next_at = current + delay
+        self.backoff[effect_id] = backoff
+        log.warning("%s failed (attempt %d), retrying in %gs: %s", what, backoff.attempts, delay, error)
+        self._loop.call_later(delay, self.inbox.put_nowait, Wake())
+        return backoff
+
+    def _succeeded(self, effect_id: str) -> None:
+        self.backoff.pop(effect_id, None)
+
+    # --- Reading the files ------------------------------------------------------------
+
+    def _views(self) -> tuple[list[PlanView], set[str]]:
+        """Every Plan as its files say, and the vault files that cannot be read (each holds an agent slot)."""
+        views, unreadable = [], set(self.registry.index.errors)
+        for project in self.registry.projects:
+            for path in self.registry.plan_dirs(project):
+                vault = PlanVault(path, project, self.registry.index)
+                if (path / REJECTING).exists():
+                    self.rejecting.add((project, vault.number))
+                try:
+                    views.append(PlanView(project, vault.number, vault, vault.stage(), vault.read_spec(), vault.read_plan()))
+                except VaultError as error:
+                    log.warning("Engine: skipping an unreadable Plan: %s", error)
+                    unreadable.add(str(path))
+        return views, unreadable
+
+    def _view(self, project: str, number: int) -> PlanView | None:
+        try:
+            vault = self.registry.plan_vault(project, number)
+            return PlanView(project, number, vault, vault.stage(), vault.read_spec(), vault.read_plan())
+        except VaultError:
+            return None
+
+    def _plan(self, project: str, number: int) -> PlanView:
+        """The Plan a user action targets."""
+        if project not in self.registry.projects:
+            raise EngineError(f"Unknown Project {project!r}")
+        if (project, number) in self.rejecting:
+            raise EngineError(f"{project} PLAN-{number:03d} is being rejected")
+        view = self._view(project, number)
+        if view is None:
+            self.registry.plan_vault(project, number)  # raises the VaultError naming what is missing
+            raise EngineError(f"{project} PLAN-{number:03d} cannot be read")
+        return view
+
+    # --- Reconciliation ---------------------------------------------------------------
+
+    @staticmethod
+    def _guarded(what: str, apply: Callable[[], Any]) -> None:
+        """One Plan's failure is logged and left to the next reconciliation; it never stops the others."""
+        try:
+            apply()
+        except Exception:
+            log.exception("Engine: %s failed; tried again at the next reconciliation", what)
+
+    def _reconcile(self, observe) -> None:
+        views, unreadable = self._views()
+        live = []
+        for view in views:
+            if view.key in self.rejecting:
+                self._guarded(f"rejecting {view.project} {view.vault.id}", lambda: self._emit_reject(view))
+            else:
+                self._guarded(f"completing the files of {view.project} {view.vault.id}", lambda: self._ensure_files(view))
+                live.append(view)
+        for view in live:
+            for label in (SPEC, PLAN):
+                if view.document(label) is not None:
+                    self._guarded(f"the owed effects of {view.project} {view.vault.id} {label}", lambda: self._emit_owed(view, label))
+        self._schedule(live, unreadable)
+        observed = {}
+        for view in live:
+            document = view.document(view.label) if view.label else None
+            if document is not None and document.session_id:
+                observed[document.session_id] = (view, view.label, document)
+        self.hints.follow(set(observed))
+        if observe is not None:
+            for session, (view, label, document) in observed.items():
+                if observe is ALL or session in observe:
+                    self._emit(Observe((view.project, view.number, label), document.gen, session, self._watched_turn(label, document)))
+
+    def _ensure_files(self, view: PlanView) -> PlanView:
+        """Planning without PLAN.md gets it (stopped right after the SPEC approval); an approved PLAN without its cards
+        gets them (stopped between the approval and the card files)."""
+        vault = view.vault
+        if view.stage == "planning" and view.plan is None:
+            view.plan = vault.update_document(PLAN, lambda document: setattr(document, "gen", 1))
+        elif view.stage == "execution" and not (vault.cards_dir.is_dir() and any(vault.cards_dir.iterdir())):
+            try:
+                cards = vault.create_cards()
+                self._publish("plan_approved", (view.project, view.number, PLAN), view.plan.session_id, cards=[card.id for card in cards])
+            except (OSError, VaultError):
+                log.exception("%s %s: creating the cards failed; tried again at the next reconciliation", view.project, vault.id)
+        return view
+
+    @staticmethod
+    def _watched_turn(label: str, document: Document) -> Outgoing | None:
+        """The engine message whose turn end matters: the planner's, while it owes a valid plan_submit."""
+        last = document.last_message
+        if label != PLAN or not last or last.get("session_id") != document.session_id:
+            return None
+        if document.status != "under_development" or document.attention != "none" or document.held_answers:
+            return None
+        if any(effect.type == "message" for effect in document.owed):
+            return None
+        return Outgoing(**last)
+
+    def _emit_owed(self, view: PlanView, label: str) -> None:
+        """Emit the owed effects that are due: the first owed message of the active document (messages to a session go
+        in order, once it exists), every email, and one commit of the Plan at a time."""
+        document, key = view.document(label), (view.project, view.number, label)
+        first_message = True
+        for effect in document.owed:
+            if effect.id in self.inflight or not self._due(effect.id):
+                first_message = first_message and effect.type != "message"
+                continue
+            if effect.type == "message":
+                if not first_message:
+                    continue
+                first_message = False
+                session = effect.data.get("session_id")
+                if label != view.label or not session or session != document.session_id:
+                    continue  # waits for the session to start
+                if not effect.data.get("prepared"):
+                    self._emit(PrepareMessage(key, effect.id, session))
+                else:
+                    self._emit(SendMessage(key, Outgoing(session, effect.data["text"], effect.id, effect.data.get("after"))))
+            elif effect.type == "email":
+                notification = self._notification(view, label, effect)
+                if notification is None:
+                    view.vault.settle_effect(label, effect.id)
+                else:
+                    self._emit(SendEmail(key, effect.id, notification))
+            elif effect.type == "commit":
+                transition = effect.data["transition"]
+                if any(isinstance(e, Commit) and e.vault.path == view.vault.path for e in self.inflight.values()):
+                    continue
+                if transition == "plan_approved" and not view.vault.cards_dir.is_dir():
+                    continue
+                self._emit(Commit(key, effect.id, view.vault, transition))
+
+    def _notification(self, view: PlanView, label: str, effect: OwedEffect) -> Notification | None:
+        base, kind = self.notifier.base_url, effect.data.get("kind")
+        try:
+            if kind in ("spec_submitted", "plan_submitted"):
+                return render_document_submitted(base, view.project, view.number, label, view.document(label))
+            if kind == "question":
+                return render_question(base, view.project, view.number, label, effect.data.get("params") or {})
+            if kind == "plan_blocked":
+                return render_plan_blocked(base, view.project, view.number, effect.data.get("reason") or "")
+        except Exception:
+            log.exception("%s PLAN-%03d %s: the %s email cannot be rendered; dropped", view.project, view.number, label, kind)
+            return None
+        log.error("%s PLAN-%03d %s: unknown email kind %r; dropped", view.project, view.number, label, kind)
+        return None
+
+    def _active_cards(self) -> int:
+        return sum(1 for row in self.registry.index.cards() if row["column"] in ACTIVE_COLUMNS and row["attention"] == "none")
+
+    def _in_use(self, live: list[PlanView], unreadable: set[str]) -> int:
+        holders = {(v.project, v.number, v.label) for v in live if v.label and _occupies(v.document(v.label))}
+        return len(holders | set(self.leases)) + self._active_cards() + len(unreadable)
+
+    def _schedule(self, live: list[PlanView], unreadable: set[str]) -> None:
+        """Start the sessions and deliver the held answers that fit in the free agent slots, in queue order."""
+        wants = []
+        for view in live:
+            if view.label is None:
+                continue
+            key, document = (view.project, view.number, view.label), view.document(view.label)
+            for answer in document.held_answers:
+                wants.append((0, view.age, view.project, view.number, key, answer))
+            if _wants_session(document):
+                wants.append((1, view.age, view.project, view.number, key, None))
+        wanting = {want[4] for want in wants}
+        for key in [k for k in self.leases if k not in wanting]:
+            del self.leases[key]
+        free = self.config.max_concurrent_agents - self._in_use(live, unreadable)
+        views = {view.key: view for view in live}
+        for _, _, _, _, key, answer in sorted(wants, key=lambda want: want[:4]):
+            view = views[key[:2]]
+            effect = DeliverAnswer(key, answer) if answer is not None else self._start_effect(view)
+            if effect.id in self.inflight or not self._due(effect.id):
+                continue
+            if key not in self.leases:
+                if free <= 0:
+                    continue
+                free -= 1
+                self.leases[key] = "answer" if answer is not None else "start"
+            self._emit(effect)
+
+    def _start_effect(self, view: PlanView) -> StartSession:
+        label = view.label
+        _, agent = ROLES[label]
+        title = f"{view.project} {view.vault.id} {label}: {view.spec.title or view.vault.slug}"
+        worktree = self.registry.gits[view.project].plan_worktree(view.number)
+        return StartSession((view.project, view.number, label), view.document(label).gen, agent, worktree, title)
+
+    def _emit_reject(self, view: PlanView) -> None:
+        sessions = [view.spec.session_id, view.plan and view.plan.session_id]
+        for card in view.vault.list_cards(strict=False):
+            sessions += [card.generator_session_id, *card.evaluator_session_ids]
+        effect = RejectPlan(view.key, view.vault, list(dict.fromkeys(filter(None, sessions))))
+        if self._due(effect.id):
+            self._emit(effect)
+
+    # --- Writes -----------------------------------------------------------------------
+
+    def _transition(self, view: PlanView, label: str, mutate: Callable[[Document], None]) -> Document:
+        """One transition of a document: `mutate`, `gen` + 1 and `updated_at`, in one write."""
+
+        def apply(document: Document) -> None:
+            mutate(document)
+            document.gen += 1
+
+        return view.vault.update_document(label, apply)
+
+    @staticmethod
+    def _bookkeeping(view: PlanView, label: str, mutate: Callable[[Document], None]) -> Document:
+        return view.vault.update_document(label, mutate, bookkeeping=True)
+
+    def _message(self, gen: int, session_id: str | None, text: str, kind: str, *, fresh: bool = False) -> OwedEffect:
+        """A new owed message; to a just created session (`fresh`) it needs no `after` read first (the session has no item)."""
+        effect = _owe("message", gen, session_id=session_id, text=text, kind=kind, prepared=fresh, after=None)
+        self.executors.fresh.add(effect.id)
+        return effect
+
+    def _email(self, gen: int, kind: str, **data) -> list[OwedEffect]:
+        """An owed email, unless no channel is configured (notifications in the UI only)."""
+        return [_owe("email", gen, kind=kind, **data)] if self.notifier.channels else []
+
+    # --- Commands ---------------------------------------------------------------------
+
+    def _cmd_create_plan(self, reply, project: str, title: str, description: str):
+        title, description = title.strip(), description.strip()
+        if not title or not description:
+            raise EngineError("A Plan needs a title and an initial description")
+        if project not in self.registry.projects:
+            raise EngineError(f"Unknown Project {project!r}")
+        self._emit(PreparePlan(project, title, description, reply))
+        return DEFERRED
+
+    def _cmd_approve(self, reply, project: str, number: int, card: str, edits: str | None, expected_updated_at: str | None):
+        if card not in (SPEC, PLAN):
+            raise EngineError(f"Approve applies to SPEC or PLAN, not {card}")
+        view = self._plan(project, number)
+        document = _require_review(card, view.document(card), expected_updated_at)
+        edits = edits if edits and edits.strip() else None
+        transition = "spec_approved" if card == SPEC else "plan_approved"
+
+        def approve(d: Document) -> None:
+            d.body = edits if edits is not None else d.body
+            d.status, d.last_message, d.held_answers = "approved", None, []
+            _set_questions(d, [])
+            d.owed = [e for e in d.owed if e.type != "message"]
+            if self.registry.versioning:
+                d.owed.append(_owe("commit", d.gen + 1, transition=transition))
+
+        self._transition(view, card, approve)
+        key = (project, number, card)
+        if card == SPEC:
+            view.vault.update_document(PLAN, lambda d: setattr(d, "gen", max(d.gen, 1)))  # the PLAN card, waiting for its planner
+            self._publish("spec_approved", key, document.session_id)
+            return None
+        try:
+            cards = [c.id for c in view.vault.create_cards()]
+        except (OSError, VaultError):
+            log.exception("%s %s: creating the cards failed; tried again at the next reconciliation", project, view.vault.id)
+            cards = []
+        self._publish("plan_approved", key, document.session_id, cards=cards)
+        return None
+
+    def _cmd_regenerate(self, reply, project: str, number: int, card: str, instructions: str, edits: str | None, expected_updated_at: str | None):
+        if card not in (SPEC, PLAN):
+            raise EngineError(f"Regenerate applies to SPEC or PLAN, not {card}")
+        if not instructions or not instructions.strip():
+            raise EngineError("Regenerate needs instructions for the agent; nothing was sent")
+        view = self._plan(project, number)
+        document = _require_review(card, view.document(card), expected_updated_at, blocked_ok=card == PLAN)
+        edits = edits if edits and edits.strip() else None
+
+        def reopen(d: Document) -> None:
+            d.body = edits if edits is not None else d.body
+            d.status, d.reprompts, d.blocked_reason = "under_development", 0, None
+            if d.attention == "blocked":
+                d.attention = "question" if d.question else "none"
+            d.owed.append(self._message(d.gen + 1, d.session_id, instructions, "instructions"))
+
+        self._transition(view, card, reopen)
+        self._publish("regenerated", (project, number, card), document.session_id)
+        return None
+
+    def _cmd_reject(self, reply, project: str, number: int):
+        if project not in self.registry.projects:
+            raise EngineError(f"Unknown Project {project!r}")
+        vault = self.registry.plan_vault(project, number)
+        marker = vault.path / REJECTING
+        if not marker.exists():
+            marker.write_text("")
+        self.rejecting.add((project, number))
+        return None
+
+    def _cmd_chat(self, reply, project: str, number: int, card: str, text: str):
+        if not text.strip():
+            raise EngineError("Empty chat message")
+        view = self._plan(project, number)
+        if card in (SPEC, PLAN):
+            session = getattr(view.document(card), "session_id", None)
+        else:
+            target = view.vault.read_card(card)
+            session = target.current_evaluator if target.column == "reviewing" else target.generator_session_id
+        if session is None:
+            raise EngineError(f"{card} has no agent session yet")
+        self._emit(Chat(session, text, reply))
+        return DEFERRED
+
+    def _cmd_answer(self, reply, project: str, number: int, card: str, content: dict | None, action: str, elicitation_id: str | None):
+        if action not in ANSWER_ACTIONS:
+            raise EngineError(f"Invalid action {action!r}; expected one of {', '.join(ANSWER_ACTIONS)}")
+        if card not in (SPEC, PLAN):
+            raise EngineError(f"{card} has no pending question")  # card questions run on this engine from Phase 9
+        view = self._plan(project, number)
+        document = view.document(card)
+        pending = _pending(document) if document is not None else []
+        question = next((q for q in pending if elicitation_id in (None, q["elicitation_id"])), None)
+        if question is None:
+            raise EngineError(f"{card} has no pending question" + (f" {elicitation_id}" if elicitation_id else ""))
+        asked = _questions(question.get("params") or {})
+        if action == "accept" and asked:
+            expected = [q["question"] for q in asked]
+            if not isinstance(content, dict) or set(content) != set(expected) or not all(map(_answered, content.values())):
+                raise EngineError("Answer every question with a label or free text: " + "; ".join(expected))
+        held = HeldAnswer(
+            question["session_id"], question["elicitation_id"], _question_text(question.get("params") or {}),
+            content if action == "accept" and asked else None, action, now(),
+        )
+
+        def record(d: Document) -> None:
+            _set_questions(d, [q for q in _pending(d) if q["elicitation_id"] != held.elicitation_id])
+            d.held_answers.append(held)
+
+        self._transition(view, card, record)
+        self._publish("question_answered", (project, number, card), held.session_id, elicitation_id=held.elicitation_id)
+        return None
+
+    def _cmd_retry(self, reply, project: str, number: int, card: str, instructions: str | None):
+        raise EngineError(f"{card} is not blocked; Retry applies to blocked cards")  # card flows run on this engine from Phase 9
+
+    # --- MCP tools ----------------------------------------------------------------------
+
+    def _tool(self, session_id: str | None, name: str, arguments: dict) -> dict:
+        """Validated synchronously against the files; a refused call changes no file and publishes nothing. Repeating an
+        identical call succeeds without effects."""
+        try:
+            if name not in TOOL_RULES:
+                raise ToolError(f"Unknown tool: {name}")
+            args = OmnimaestroTools._arguments(name, arguments)
+            owner = self.tools._owner(session_id, TOOL_RULES[name][0], args.get("card_id"))
+            if (owner.project, owner.plan) in self.rejecting:
+                raise ToolError(f"{owner.target} is being rejected")
+            view = self._view(owner.project, owner.plan)
+            if view is None:
+                raise ToolError(f"{owner.target} no longer exists")
+            OmnimaestroTools._check_files(view.vault, owner, session_id)
+            text, data, changed = getattr(self, f"_tool_{name}")(view, owner, **args)
+        except PlanValidationError as invalid:
+            text = "The PLAN is invalid and was not stored. Fix every error below and submit the complete PLAN again:\n"
+            return _text_result(text + "\n".join(f"- {e}" for e in invalid.errors), error=True, structuredContent={"errors": invalid.errors})
+        except (ToolError, VaultError) as rejected:
+            return _text_result(str(rejected), error=True)
+        if changed:
+            self.events.publish(Event(TOOL_RULES[name][1], owner.project, owner.plan, owner.card, session_id, data))
+        return _text_result(text)
+
+    def _submit(self, view: PlanView, label: str, content: str) -> bool:
+        document = view.document(label)
+        if document is not None and document.status == "approved":
+            raise FrozenFileError(f"{view.vault.id}: {label} is approved and frozen")
+        if document is not None and document.status == "under_review" and document.body == content:
+            return False
+
+        def submit(d: Document) -> None:
+            d.body, d.status, d.reprompts = content, "under_review", 0
+            d.owed += self._email(d.gen + 1, "spec_submitted" if label == SPEC else "plan_submitted")
+
+        self._transition(view, label, submit)
+        return True
+
+    def _tool_spec_submit(self, view: PlanView, owner: Owner, content: str):
+        changed = self._submit(view, SPEC, content)
+        return f"SPEC stored for {view.vault.id}; it is now under review by the user.", {}, changed
+
+    def _tool_plan_submit(self, view: PlanView, owner: Owner, content: str):
+        changed = self._submit(view, PLAN, content)
+        return f"PLAN stored for {view.vault.id}; it is now under review by the user.", {}, changed
+
+    def _tool_card_check_task(self, view: PlanView, owner: Owner, card_id: str, task_id: str):
+        card = view.vault.read_card(card_id)
+        if any(task.id == task_id and task.done for task in card.tasks):
+            return f"{card_id} {task_id} marked as done.", {"task_id": task_id}, False
+        text, data = self.tools._card_check_task(view.vault, card_id, task_id)
+        return text, data, True
+
+    def _tool_card_set_criterion(self, view: PlanView, owner: Owner, card_id: str, criterion_id: str, result: str, evidence: str):
+        card = view.vault.read_card(card_id)
+        same = any(c.id == criterion_id and c.result == result and c.evidence == evidence.strip() for c in card.criteria)
+        text, data = (f"{card_id} {criterion_id} recorded as {result}.", {"criterion_id": criterion_id, "result": result}) if same else (
+            self.tools._card_set_criterion(view.vault, card_id, criterion_id, result, evidence))
+        return text, data, not same
+
+    def _tool_card_submit(self, view: PlanView, owner: Owner, card_id: str, summary: str):
+        text, data = self.tools._card_submit(view.vault, card_id, summary)
+        return text, data, True
+
+    # --- Effect results -----------------------------------------------------------------
+
+    def _done_PreparePlan(self, effect: PreparePlan, result, error) -> None:
+        if error is not None:
+            if not effect.reply.done():
+                effect.reply.set_exception(error)
+            return
+        number, worktree = result
+        project = self.registry.projects[effect.project]
+        base = worktree if self.registry.versioning else project.path
+        vault = PlanVault.at(base, number, slugify(effect.title), effect.project, self.registry.index)
+        try:
+            vault.create(title=effect.title, description=effect.description, created_at=now())
+        except VaultError as failed:
+            if not effect.reply.done():
+                effect.reply.set_exception(failed)
+            return
+        if not effect.reply.done():
+            effect.reply.set_result(vault)
+        self._publish("plan_created", (effect.project, number, SPEC), title=effect.title)
+
+    def _done_StartSession(self, effect: StartSession, session: str | None, error) -> None:
+        key = effect.key
+        if error is not None:
+            self._retry_later(effect.id, f"Starting the {effect.agent} session of {key}", error)
+            return
+        self._succeeded(effect.id)
+        view = None if key[:2] in self.rejecting else self._view(*key[:2])
+        document = view.document(key[2]) if view is not None and view.label == key[2] else None
+        if document is None or document.gen != effect.gen or not _wants_session(document):
+            log.info("%s: the session %s started for gen %d is not needed any more; archiving it", key, session, effect.gen)
+            self.leases.pop(key, None)
+            self._emit(Archive(session))
+            return
+        workspace = self.registry.gits[key[0]].plan_worktree(key[1])
+        target = self.registry.projects[key[0]]
+        if key[2] == SPEC:
+            first = specifier_message(target, view.vault, workspace, view.spec.title or view.vault.slug, view.spec.description or view.spec.title or "")
+        else:
+            first = planner_message(target, view.vault, workspace)
+
+        def assign(d: Document) -> None:
+            d.session_id, d.last_message, d.briefed_session = session, None, None
+            retargeted = [replace(e, data=e.data | {"session_id": session, "prepared": True, "after": None}) if e.type == "message" else e for e in d.owed]
+            d.owed = [self._message(d.gen + 1, session, first, "brief", fresh=True), *retargeted]
+
+        self._transition(view, key[2], assign)
+        self.leases.pop(key, None)
+        self._publish("session_started", key, session, role=ROLES[key[2]][0])
+
+    def _owed_message(self, key: Key, effect_id: str) -> tuple[PlanView, OwedEffect] | None:
+        view = self._view(*key[:2])
+        document = view.document(key[2]) if view is not None else None
+        owed = next((e for e in document.owed if e.id == effect_id), None) if document is not None else None
+        return (view, owed) if owed is not None else None
+
+    def _done_PrepareMessage(self, effect: PrepareMessage, after, error) -> None:
+        if error is not None:
+            self._message_failed(effect.key, effect.effect_id, effect.session_id, error)
+            return
+        self._succeeded(effect.id)
+        found = self._owed_message(effect.key, effect.effect_id)
+        if found is not None:
+            view, owed = found
+            prepared = replace(owed, data=owed.data | {"after": after, "prepared": True})
+            self._bookkeeping(view, effect.key[2], lambda d: setattr(d, "owed", [prepared if e.id == owed.id else e for e in d.owed]))
+
+    def _done_SendMessage(self, effect: SendMessage, result, error) -> None:
+        out, key = effect.out, effect.key
+        if error is not None:
+            self._message_failed(key, out.stable_id, out.session_id, error)
+            return
+        if result is Delivery.PENDING:
+            self._retry_later(effect.id, f"Delivering message {out.stable_id} to {out.session_id} (still pending)", "pending")
+            return
+        self._succeeded(effect.id)
+        found = self._owed_message(key, out.stable_id)
+        if found is None:
+            return
+        view, owed = found
+        if isinstance(result, Outgoing):  # absorbed after an interrupt: the same message under a fresh stable id
+            renewed = OwedEffect("message", result.stable_id, owed.gen, owed.data | {"after": result.after, "prepared": True})
+            self.executors.fresh.add(renewed.id)
+            self._bookkeeping(view, key[2], lambda d: setattr(d, "owed", [renewed if e.id == owed.id else e for e in d.owed]))
+            return
+
+        def delivered(d: Document) -> None:
+            d.owed = [e for e in d.owed if e.id != owed.id]
+            d.last_message = asdict(out)
+            if owed.data.get("kind") == "brief":
+                d.briefed_session = out.session_id
+            if owed.data.get("kind") != "reprompt":
+                d.reprompts = 0
+
+        self._bookkeeping(view, key[2], delivered)
+
+    def _message_failed(self, key: Key, effect_id: str, session: str, error: BaseException) -> None:
+        if isinstance(error, OmnigentAPIError) and error.status == 404:
+            self._succeeded(effect_id)
+            view = self._view(*key[:2])
+            document = view.document(key[2]) if view is not None else None
+            if document is not None and document.session_id == session and view.label == key[2]:
+                self._session_gone(view, key[2], document)
+            return
+        self._retry_later(effect_id, f"Sending message {effect_id} to session {session}", error)
+
+    def _done_SendEmail(self, effect: SendEmail, result, error) -> None:
+        view = self._view(*effect.key[:2])
+        if error is None:
+            self._succeeded(effect.id)
+            if view is not None:
+                view.vault.settle_effect(effect.key[2], effect.effect_id)
+            return
+        backoff = self._retry_later(effect.id, f"The email {effect.notification.subject!r}", error)
+        if self._loop.time() - backoff.first_failed >= self.config.email_retry_window:
+            log.error("Dropping the email %r: it kept failing for %gs (%s)", effect.notification.subject, self.config.email_retry_window, error)
+            self._succeeded(effect.id)
+            if view is not None:
+                view.vault.settle_effect(effect.key[2], effect.effect_id)
+            self._publish("email_dropped", effect.key, subject=effect.notification.subject)
+
+    def _done_Commit(self, effect: Commit, result, error) -> None:
+        if error is not None:
+            self._retry_later(effect.id, f"The {effect.vault.id} {effect.transition} commit", error)
+            return
+        self._succeeded(effect.id)
+        if effect.vault.path.exists():
+            effect.vault.settle_effect(effect.key[2], effect.effect_id)
+
+    def _done_Observe(self, effect: Observe, observation: Observation | None, error) -> None:
+        key = effect.key
+        if error is not None:
+            log.warning("Reading session %s of %s failed; read again at the next tick or hint: %s", effect.session_id, key, error)
+            return
+        view = None if key[:2] in self.rejecting else self._view(*key[:2])
+        document = view.document(key[2]) if view is not None and view.label == key[2] else None
+        if document is None or document.gen != effect.gen or document.session_id != effect.session_id:
+            return  # emitted for an older version of the target
+        if observation.gone:
+            self._session_gone(view, key[2], document)
+        elif not self._record_questions(view, key[2], document, observation.elicitations) and observation.turn is not None:
+            watched = self._watched_turn(key[2], document)
+            if watched is not None and effect.last is not None and watched.stable_id == effect.last.stable_id:
+                self._planner_turn_ended(view, document, observation.turn)
+
+    def _record_questions(self, view: PlanView, label: str, document: Document, elicitations: list[dict]) -> bool:
+        """New elicitations become questions (each owes an email); recorded questions Omnigent no longer has are dropped."""
+        session, key = document.session_id, (view.project, view.number, label)
+        live = {e["elicitation_id"]: e for e in elicitations}
+        recorded = _pending(document)
+        known = {q["elicitation_id"] for q in recorded} | {a.elicitation_id for a in document.held_answers}
+        new = [{"session_id": session, "elicitation_id": eid, "params": e.get("params") or {}} for eid, e in live.items() if eid not in known]
+        resolved = [q for q in recorded if q["elicitation_id"] not in live]
+        if not new and not resolved:
+            return False
+
+        def record(d: Document) -> None:
+            _set_questions(d, [q for q in _pending(d) if q["elicitation_id"] in live] + new)
+            for question in new:
+                d.owed += self._email(d.gen + 1, "question", params=question["params"])
+
+        self._transition(view, label, record)
+        for question in new:
+            self._publish("question_asked", key, session, elicitation_id=question["elicitation_id"])
+        for question in resolved:
+            self._publish("question_resolved", key, session, elicitation_id=question["elicitation_id"])
+        return True
+
+    def _planner_turn_ended(self, view: PlanView, document: Document, turn) -> None:
+        """A planner turn ended without a valid plan_submit: re-prompted up to MAX_REPROMPTS times, then blocked."""
+        key = (view.project, view.number, PLAN)
+        if document.reprompts < MAX_REPROMPTS:
+            attempt = document.reprompts + 1
+            text = planner_reprompt_message() + f"\n(Re-prompt {attempt} of {MAX_REPROMPTS}.)\n"
+
+            def reprompt(d: Document) -> None:
+                d.reprompts = attempt
+                d.owed.append(self._message(d.gen + 1, d.session_id, text, "reprompt"))
+
+            self._transition(view, PLAN, reprompt)
+            self._publish("planner_reprompted", key, document.session_id, attempt=attempt)
+            return
+        reason = f"The planner ended {MAX_REPROMPTS + 1} turns without a valid plan_submit"
+        if turn.failed:
+            reason += f" (the last one failed: {(turn.error or {}).get('code') or 'unknown error'})"
+        reason += ". Regenerate with instructions to resume it."
+
+        def block(d: Document) -> None:
+            d.attention, d.blocked_reason = "blocked", reason
+            d.owed += self._email(d.gen + 1, "plan_blocked", reason=reason)
+
+        self._transition(view, PLAN, block)
+        self._publish("plan_blocked", key, document.session_id, reason=reason)
+
+    def _session_gone(self, view: PlanView, label: str, document: Document) -> None:
+        """The session no longer exists (deleted or archived): a new one is started (keeping the slot of a working
+        one); its questions are dropped, held answers and owed instructions go to the new session as messages."""
+        key, old = (view.project, view.number, label), document.session_id
+        working = _occupies(document)
+
+        def forget(d: Document) -> None:
+            kept = [
+                replace(e, data=e.data | {"session_id": None, "prepared": False, "after": None}) if e.type == "message" else e
+                for e in d.owed if not (e.type == "message" and e.data.get("kind") == "brief")
+            ]
+            answers = [self._message(d.gen + 1, None, answer_message(a.question, a.content, a.action), "answer") for a in d.held_answers]
+            d.session_id, d.last_message, d.briefed_session, d.held_answers = None, None, None, []
+            d.owed = kept + answers
+            _set_questions(d, [])
+
+        self._transition(view, label, forget)
+        if working:
+            self.leases[key] = "replacement"
+        self._emit(Archive(old))
+        self._publish("session_gone", key, old)
+
+    def _done_DeliverAnswer(self, effect: DeliverAnswer, result: str | None, error) -> None:
+        key, answer = effect.key, effect.answer
+        if self.leases.get(key) == "answer":
+            del self.leases[key]
+        if error is not None or result == "pending":
+            self._retry_later(effect.id, f"Delivering the answer to {answer.elicitation_id}", error or "still pending")
+            return
+        self._succeeded(effect.id)
+        view = self._view(*key[:2])
+        document = view.document(key[2]) if view is not None and view.label == key[2] else None
+        if document is None or answer.elicitation_id not in {a.elicitation_id for a in document.held_answers}:
+            return
+        as_message = result == "expired"
+
+        def delivered(d: Document) -> None:
+            d.held_answers = [a for a in d.held_answers if a.elicitation_id != answer.elicitation_id]
+            if as_message:
+                target = d.session_id if answer.session_id == d.session_id else None
+                d.owed.append(self._message(d.gen + 1, target, answer_message(answer.question, answer.content, answer.action), "answer"))
+
+        self._transition(view, key[2], delivered)
+        self._publish("answer_delivered", key, answer.session_id, elicitation_id=answer.elicitation_id, as_message=as_message)
+
+    def _done_Archive(self, effect: Archive, result, error) -> None:
+        if error is not None:
+            log.warning("Archiving session %s failed: %s", effect.session_id, error)
+
+    def _done_RejectPlan(self, effect: RejectPlan, sessions, error) -> None:
+        if error is not None:
+            self._retry_later(effect.id, f"Rejecting {effect.plan[0]} PLAN-{effect.plan[1]:03d}", error)
+            return
+        self._succeeded(effect.id)
+        self.rejecting.discard(effect.plan)
+        for key in [k for k in self.leases if k[:2] == effect.plan]:
+            del self.leases[key]
+        self._publish("plan_rejected", effect.plan, sessions=sessions)
+
+    def _done_Chat(self, effect: Chat, session, error) -> None:
+        if effect.reply.done():
+            return
+        if error is not None:
+            effect.reply.set_exception(error)
+        else:
+            effect.reply.set_result(session)
+

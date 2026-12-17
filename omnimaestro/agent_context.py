@@ -197,3 +197,16 @@ def planner_reprompt_message() -> str:
         f"{REPROMPT_HEADER}\n\nYour last turn ended without a successful plan_submit. Submit the complete PLAN with plan_submit, "
         "fixing and resubmitting it until it is accepted.\n"
     )
+
+
+def answer_message(question: str, content: dict | None, action: str) -> str:
+    """A user answer to a question that Omnigent no longer holds (the 24 h wait expired): the question and the answer."""
+    lines = ["# Omnimaestro: answer to your question", "", "You asked the user:", "", question.strip() or "(no text)", "", "The user answered:", ""]
+    if content:
+        for asked, given in content.items():
+            value = ", ".join(given) if isinstance(given, list) else given
+            lines.append(f"- {asked.strip()}: {_indent(str(value), '  ')}")
+    else:
+        lines.append({"accept": "Allowed.", "decline": "Denied."}.get(action, "Cancelled."))
+    lines += ["", "Your question had expired, so the answer comes as this message. Continue from it."]
+    return "\n".join(lines) + "\n"

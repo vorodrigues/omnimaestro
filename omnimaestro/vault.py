@@ -62,7 +62,7 @@ class FrozenFileError(VaultError):
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")  # versions seen by the user differ within a second
 
 
 def slugify(text: str) -> str:
@@ -248,9 +248,15 @@ class Document:
     owed: list[OwedEffect] = field(default_factory=list)
     held_answers: list[HeldAnswer] = field(default_factory=list)
     blocked_reason: str | None = None
+    # The engine's latest message delivered to `session_id` (an Outgoing: session_id, text, stable_id, after), whose
+    # turn end the engine watches; and when the Plan was created (SPEC.md; the queue for agent slots is oldest first).
+    last_message: dict | None = None
+    created_at: str | None = None
 
 
-DOCUMENT_OPTIONAL = ("queued_questions", "pending_message", "pending_effect", "pending_email", "briefed_session", "reprompts", "blocked_reason")
+DOCUMENT_OPTIONAL = (
+    "queued_questions", "pending_message", "pending_effect", "pending_email", "briefed_session", "reprompts", "blocked_reason", "last_message", "created_at",
+)
 CONTROL = ("gen", "owed", "held_answers")
 
 
@@ -598,12 +604,12 @@ class PlanVault:
         plan = self.read_plan()
         return "execution" if plan is not None and plan.status == "approved" else "planning"
 
-    def create(self, session_id: str | None = None, title: str | None = None, description: str | None = None) -> Document:
+    def create(self, session_id: str | None = None, title: str | None = None, description: str | None = None, *, created_at: str | None = None) -> Document:
         """Create the Plan directory with its SPEC.md (`under_development`, empty body, the Plan title and description)."""
         with _LOCK:
             if self.path.exists():
                 raise VaultError(f"{self.id}: {self.path} already exists")
-            document = Document("under_development", session_id, now(), "", title=title, description=description)
+            document = Document("under_development", session_id, now(), "", title=title, description=description, created_at=created_at)
             _write_document(self.spec_path, document)
             self._sync()
             return document
@@ -663,6 +669,38 @@ class PlanVault:
         _write_document(path, document)
         self._sync()
         return document
+
+    def update_document(self, kind: str, mutate: Callable[[Document], None], *, bookkeeping: bool = False) -> Document:
+        """Read SPEC.md or PLAN.md (`kind`), apply `mutate` and write it back: the engine authority's single write per transition.
+
+        A transition (default) follows the mutability rules (SPEC only in Specification, PLAN only in Planning; a PLAN
+        under review or approved must decompose) and sets `updated_at`. `bookkeeping` changes only the engine control
+        fields (hidden from agents), in any stage, and keeps `updated_at` (the version the user reviews).
+        A missing PLAN.md starts as `under_development`. `gen` only grows.
+        """
+        with _LOCK:
+            path = self.spec_path if kind == "SPEC" else self.plan_path
+            if kind == "SPEC":
+                current = self.read_spec()
+            else:
+                current = self.read_plan() or Document("under_development", None, "", "")
+            document = replace(current, queued_questions=list(current.queued_questions), owed=list(current.owed), held_answers=list(current.held_answers))
+            mutate(document)
+            _check_gen(path, current.gen, document.gen)
+            if bookkeeping:
+                changed = {name for name in asdict(document) if getattr(document, name) != getattr(current, name)}
+                if changed - HIDDEN_FROM_AGENTS:
+                    raise VaultError(f"{self.id}: a bookkeeping write of {kind} cannot change {', '.join(sorted(changed - HIDDEN_FROM_AGENTS))}")
+            else:
+                stage = self.stage()
+                if stage != ("specification" if kind == "SPEC" else "planning"):
+                    raise FrozenFileError(f"{self.id}: {path.name} is frozen in the {stage} stage")
+                if kind == "PLAN" and document.status != "under_development":
+                    _cards_from_plan(document.body, now())
+                document.updated_at = now()
+            _write_document(path, document)
+            self._sync()
+            return document
 
     def settle_document(self, kind: str, effect: str | None = None, *, field: str = "pending_effect", if_value: str | None = None) -> Document:
         """Set SPEC.md's or PLAN.md's `pending_effect` (or `pending_email`): engine bookkeeping, so allowed once frozen

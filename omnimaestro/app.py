@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from omnimaestro.config import Config
+from omnimaestro.core import Engine as CoreEngine
 from omnimaestro.engine import Engine
 from omnimaestro.events import EventBus
 from omnimaestro.gitops import default_worktrees_dir
@@ -32,17 +33,23 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
         if setup is None:
             yield
             return
-        # A long-lived client on the server's loop.
+        # A long-lived client on the server's loop. `Config.engine` is the single switch between the engines.
         client = OmnigentClient(config.omnigent_url)
-        app.state.engine = Engine(app.state.registry, app.state.events, app.state.notifier, client, setup, tools.owners, app.state.config)
-        app.state.unsubscribe_notifier()  # the engine delivers the SPEC/PLAN submitted emails (owed until sent)
-        await app.state.engine.start()
+        state = app.state
+        if state.config.engine == "legacy":
+            state.engine = Engine(state.registry, state.events, state.notifier, client, setup, tools.owners, state.config)
+        else:
+            state.engine = CoreEngine(state.registry, state.events, state.notifier, client, setup, state.config, tools)
+            tools.route = state.engine.tool_call  # MCP calls go through the authority's inbox
+        state.unsubscribe_notifier()  # the engine delivers the SPEC/PLAN submitted emails (owed until sent)
+        await state.engine.start()
         try:
             yield
         finally:
-            await app.state.engine.close()
+            tools.route = None
+            await state.engine.close()
             await client.aclose()
-            app.state.notifier.close()
+            state.notifier.close()
 
     app = FastAPI(title="Omnimaestro", lifespan=lifespan)
     app.state.config = config

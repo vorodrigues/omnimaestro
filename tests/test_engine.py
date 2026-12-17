@@ -79,7 +79,8 @@ async def running(root: Path, fake: FakeOmnigent, *extra: str, prs: FakePullRequ
     """
     projects = discover_projects(root)
     app = create_app(parse_config(["--root", str(root), "--omnigent-url", fake.url, *extra]), projects)
-    app.state.config = replace(app.state.config, **{"session_start_base_delay": 0.01, "session_start_max_delay": 0.05, **config})
+    # These tests cover the event-driven engine, until Phase 10 removes it (tests/test_core*.py cover the new one).
+    app.state.config = replace(app.state.config, **{"engine": "legacy", "session_start_base_delay": 0.01, "session_start_max_delay": 0.05, **config})
     app.state.prs = prs or FakePullRequests()
     for git in app.state.registry.gits.values():
         git.prs = app.state.prs

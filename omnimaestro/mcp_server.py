@@ -109,6 +109,8 @@ class OmnimaestroTools:
     def __init__(self, registry: Registry, events: EventBus):
         self.registry = registry
         self.events = events
+        # With the reconciliation engine running, every tool call goes to its inbox (`Engine.tool_call`) instead of `call`.
+        self.route = None
 
     def owners(self, session_id: str) -> list[Owner]:
         """Located through the index; the files are checked again before any write."""
@@ -261,7 +263,10 @@ def mcp_router(tools: OmnimaestroTools) -> APIRouter:
                 return _rpc(message_id, error=(INVALID_PARAMS, f"Unknown tool: {name}"))
             if not isinstance(arguments, dict):
                 return _rpc(message_id, error=(INVALID_PARAMS, "arguments must be an object"))
-            result = await run_in_threadpool(tools.call, request.headers.get(SESSION_HEADER), name, arguments)
+            if tools.route is not None:
+                result = await tools.route(request.headers.get(SESSION_HEADER), name, arguments)
+            else:
+                result = await run_in_threadpool(tools.call, request.headers.get(SESSION_HEADER), name, arguments)
             return _rpc(message_id, result=result)
         return _rpc(message_id, error=(METHOD_NOT_FOUND, f"Method not found: {method}"))
 
