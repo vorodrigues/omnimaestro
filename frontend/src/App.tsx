@@ -1,28 +1,97 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { type Board as BoardData, DEFAULT_FILTERS, type Filters, fetchBoard, fetchProjects } from "./api";
+import Board, { type Selection } from "./Board";
+import FilterBar from "./FilterBar";
 
-type Project = { name: string };
+// The card of the deep link `/?project=<name>&plan=<nnn>&card=<SPEC|PLAN|CARD-kk>` (the detail modal opens on it).
+function selectionFromUrl(): Selection | null {
+  const params = new URLSearchParams(window.location.search);
+  const [project, plan, card] = [params.get("project"), params.get("plan"), params.get("card")];
+  return project && plan && card ? { project, plan: Number(plan), card } : null;
+}
 
 export default function App() {
-  const [projects, setProjects] = useState<Project[] | null>(null);
+  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
+  const [board, setBoard] = useState<BoardData | null>(null);
+  const [allProjects, setAllProjects] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Selection | null>(selectionFromUrl);
+  const latest = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const call = ++latest.current;
+    try {
+      const [data, projects] = await Promise.all([fetchBoard(filters), fetchProjects()]);
+      if (call !== latest.current) return; // a newer query (other filters) is on its way
+      setBoard(data);
+      setAllProjects(projects.map((p) => p.name));
+      setError(null);
+    } catch (e) {
+      if (call === latest.current) setError((e as Error).message);
+    }
+  }, [filters]);
 
   useEffect(() => {
-    fetch("/api/projects")
-      .then((response) => response.json())
-      .then(setProjects);
+    refresh();
+  }, [refresh]);
+
+  // Live updates: the event snapshots are unfiltered, so any state change triggers a filtered refetch
+  // (also on `ready`, which follows every reconnection and covers the events missed meanwhile).
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    let timer: number | undefined;
+    const source = new EventSource("/api/events");
+    source.onmessage = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => refreshRef.current(), 100);
+    };
+    return () => {
+      window.clearTimeout(timer);
+      source.close();
+    };
   }, []);
 
+  useEffect(() => {
+    const onPop = () => setSelected(selectionFromUrl());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const select = (selection: Selection, link: string) => {
+    window.history.pushState(null, "", link);
+    setSelected(selection);
+  };
+
   return (
-    <main>
-      <h1>Omnimaestro</h1>
-      {projects === null ? (
-        <p>Loading projects...</p>
-      ) : (
-        <ul>
-          {projects.map((project) => (
-            <li key={project.name}>{project.name}</li>
-          ))}
-        </ul>
+    <div className="app">
+      <header className="topbar">
+        <h1>Omnimaestro</h1>
+        <FilterBar filters={filters} onChange={setFilters} />
+        {board?.agents.in_use != null && (
+          <span className="badge agents" title="Agent sessions in use / --max-concurrent-agents">
+            Agents {board.agents.in_use}/{board.agents.max}
+          </span>
+        )}
+      </header>
+      {error && <div className="banner error">{error}</div>}
+      {board && board.errors.length > 0 && (
+        <div className="banner warning">
+          <strong>Unreadable files</strong>
+          <ul>
+            {board.errors.map((e) => (
+              <li key={e.path}>
+                <code>{e.path}</code>: {e.error.replace(`${e.path}: `, "")}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
-    </main>
+      {board === null ? (
+        !error && <p className="loading">Loading the board...</p>
+      ) : (
+        <Board board={board} allProjects={allProjects} filters={filters} selected={selected} onSelect={select} onChanged={refresh} />
+      )}
+    </div>
   );
 }

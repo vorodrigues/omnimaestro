@@ -1,0 +1,105 @@
+"""Serve the UI against a throwaway Root, for checking it in a browser (not a test). Never touches a real Omnigent.
+
+    uv run python tests/ui_demo.py static DIR PORT   # crafted vault, every card state; board only (no engine)
+    uv run python tests/ui_demo.py live DIR PORT     # the engine on the fake Omnigent; `with-remote` and `gamma`
+
+DIR must not exist. The index and worktrees go to DIR/xdg-state, git ignores the user's config. In `live`, play an
+agent through MCP: `curl -X POST :PORT/mcp -H 'X-Omnimaestro-Session: <session_id from /api/board>' -d <tools/call>`.
+"""
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+
+
+def seed_static(root: Path) -> None:
+    from test_api_board import QUESTION, ago, new_project, spec, write_plan
+    from omnimaestro.vault import Card, Document, HeldAnswer, LogEntry
+
+    alpha = new_project(root, "with-remote")
+    write_plan(alpha, 1, "ingestao", spec(ago(hours=2), title="Ingestão de pedidos"), Document("approved", "plan-1", ago(days=3), "# PLAN\n"), [
+        Card("CARD-01", "Bronze", column="done", updated_at=ago(hours=1)),
+        Card("CARD-02", "Silver", column="executing", depends_on=["CARD-01"], updated_at=ago(minutes=30), generator_session_id="gen-2"),
+        Card("CARD-03", "Gold", column="reviewing", iteration=1, depends_on=["CARD-02"], updated_at=ago(minutes=10),
+             generator_session_id="gen-3", evaluator_session_ids=["eval-3"], review_start=0),
+        Card("CARD-04", "Dashboards", depends_on=["CARD-03"], updated_at=ago(days=5)),
+    ])
+    write_plan(alpha, 2, "relatorios", spec(ago(days=3), status="under_review", title="Relatórios"))
+    vault = write_plan(alpha, 3, "cards", spec(ago(hours=1), title="Card states"), Document("approved", "plan-3", ago(hours=1), "# PLAN\n"), [
+        Card("CARD-01", "Question", column="executing", attention="question", question=QUESTION, updated_at=ago(minutes=1), generator_session_id="gen-1"),
+        Card("CARD-02", "Retried", column="backlog", awaiting_slot=True, updated_at=ago(minutes=1)),
+        Card("CARD-03", "Blocked", column="reviewing", attention="blocked", iteration=3, updated_at=ago(minutes=1), generator_session_id="gen-3",
+             evaluator_session_ids=["eval-1"], review_start=0, alerts=["The session gen-3 never stopped; it was orphaned."],
+             log=[LogEntry(3, "evaluator", "C1 failed", "rejected"), LogEntry(3, "blocked", "3 iterations without approval")]),
+    ])
+    (vault.cards_dir / "CARD-04-broken.md").write_text("---\nid: CARD-04\ncolumn: sideways\n---\n# CARD-04: Broken\n")
+    held = HeldAnswer("spec-session", "elicit_0", "Qual catálogo?", {"Qual catálogo?": "main"}, "accept", ago(minutes=1))
+    write_plan(alpha, 4, "revisao", spec(ago(minutes=3), status="under_development", title="Held answer and blocked PLAN", held_answers=[held]),
+               Document("under_development", "plan-4", ago(minutes=2), "", attention="blocked", blocked_reason="The planner never submitted a valid PLAN"))
+    write_plan(alpha, 5, "plano", spec(ago(minutes=9), title="PLAN under review"), Document("under_review", "plan-5", ago(minutes=8), "# PLAN\n"))
+    write_plan(alpha, 6, "spec", spec(ago(minutes=5), status="under_review", title="SPEC under review"))
+    write_plan(new_project(root, "beta"), 1, "antigo", spec(ago(days=10), title="Old Plan"))
+    new_project(root, "gamma")  # no Plans: hidden by the default Active filter
+
+
+def committed_project(root: Path, name: str) -> Path:
+    from test_api_board import new_project
+    from test_core import out
+
+    repo = new_project(root, name)
+    (repo / "code.txt").write_text("line 1\n")
+    out(repo, "add", "-A")
+    out(repo, "-c", "user.name=Demo", "-c", "user.email=demo@localhost", "commit", "-q", "-m", "initial")
+    out(repo, "-c", "init.defaultBranch=main", "push", "-q", "origin", "HEAD:main")
+    out(repo, "branch", "-M", "main")
+    return repo
+
+
+async def serve(app, port: int) -> None:
+    import uvicorn
+
+    await uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="off", log_level="warning")).serve()
+
+
+async def live(root: Path, port: int) -> None:
+    from fake_omnigent import FakeOmnigent
+    from test_core import running
+
+    committed_project(root, "with-remote")
+    committed_project(root, "gamma")
+    fake = FakeOmnigent()
+    fake.url = fake.start()
+    print(f"fake Omnigent at {fake.url}", flush=True)
+    try:
+        async with running(root, fake, "--port", str(port), tick_interval=1.0) as app:
+            print(f"UI at http://127.0.0.1:{port}", flush=True)
+            await serve(app, port)
+    finally:
+        fake.stop()
+
+
+def main() -> None:
+    mode, directory, port = sys.argv[1], Path(sys.argv[2]).resolve(), int(sys.argv[3])
+    directory.mkdir(parents=True)
+    os.environ["XDG_STATE_HOME"] = str(directory / "xdg-state")
+    root = directory / "root"
+    root.mkdir()
+    sys.path.insert(0, str(Path(__file__).parent))
+    if mode == "static":
+        from omnimaestro.app import create_app
+        from omnimaestro.cli import parse_config
+        from omnimaestro.projects import discover_projects
+
+        seed_static(root)
+        print(f"UI at http://127.0.0.1:{port}", flush=True)
+        asyncio.run(serve(create_app(parse_config(["--root", str(root), "--port", str(port)]), discover_projects(root)), port))
+    else:
+        asyncio.run(live(root, port))
+
+
+if __name__ == "__main__":
+    main()
