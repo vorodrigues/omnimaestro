@@ -76,7 +76,7 @@ async def running(root: Path, fake: FakeOmnigent, *extra: str, **config):
     """The app with the reconciliation engine on this loop; fast tick and backoff unless `config` says otherwise."""
     projects = discover_projects(root)
     app = create_app(parse_config(["--root", str(root), "--omnigent-url", fake.url, *extra]), projects)
-    defaults = {"tick_interval": 0.1, "session_start_base_delay": 0.01, "session_start_max_delay": 0.05}
+    defaults = {"tick_interval": 0.1, "session_start_base_delay": 0.01, "session_start_max_delay": 0.05, "turn_settle": 0.05}
     app.state.config = replace(app.state.config, **(defaults | config))
     app.state.prs = FakePullRequests()
     for git in app.state.registry.gits.values():

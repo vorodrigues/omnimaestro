@@ -616,6 +616,23 @@ def test_a_turn_without_final_json_is_reprompted_then_blocked_with_the_reason(pr
     asyncio.run(scenario())
 
 
+def test_a_final_answer_landing_after_the_idle_status_is_read_without_a_reprompt(project, fake):
+    """Claude-native goes idle before its final assistant message is appended (seen live in Phase 14): the engine waits
+    for it instead of re-prompting a generator that did answer."""
+    async def scenario():
+        async with running(project.parent, fake, turn_settle=2.0) as app:
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, vault, "CARD-01")
+            await until(lambda: ready(vault, "CARD-01", generator))
+            fake.reply(generator, json.dumps({"status": "completed", "summary": "Built it."}), answer_late=True)
+            await asyncio.sleep(0.5)  # idle, newest item still the brief: several observations happen meanwhile
+            fake.land_answer(generator)
+            await until(lambda: vault.read_card("CARD-01").column == "reviewing")
+            assert len(messages(fake, generator)) == 1 and vault.read_card("CARD-01").reprompts == 0
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.edge
 def test_a_user_chat_during_the_turn_does_not_hide_the_final_json(project, fake):
     async def scenario():

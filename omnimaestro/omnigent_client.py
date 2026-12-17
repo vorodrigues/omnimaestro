@@ -1,5 +1,6 @@
 """Async client for the Omnigent HTTP API (contract verified against Omnigent 0.20.0 in Phase 0)."""
 
+import asyncio
 import enum
 import json
 import uuid
@@ -19,6 +20,9 @@ STALE_CURSOR_ATTEMPTS = 3  # full enumerations tried when a page cursor vanishes
 # `error` items Omnigent persists right after a native user message the TUI never recorded (not delivered).
 SKIPPED_CODES = ("native_prompt_not_recorded", "kiro_native_prompt_not_recorded")
 TEXT_BLOCKS = ("input_text", "text", "output_text")
+# Claude-native publishes a turn's Stop edge (idle) before its forwarder appends the final assistant message (seen live
+# in Phase 14): a turn whose newest item is not an assistant message is over only if nothing lands within this many seconds.
+TURN_SETTLE = 3.0
 
 
 class OmnigentAPIError(OmnigentError):
@@ -156,8 +160,9 @@ def _body(response: httpx.Response) -> Any:
 
 
 class OmnigentClient:
-    def __init__(self, base_url: str, *, timeout: float = 30.0):
+    def __init__(self, base_url: str, *, timeout: float = 30.0, turn_settle: float = TURN_SETTLE):
         self.base_url = base_url.rstrip("/")
+        self.turn_settle = turn_settle
         self._http = httpx.AsyncClient(base_url=self.base_url, timeout=timeout)
 
     async def __aenter__(self) -> "OmnigentClient":
@@ -421,9 +426,22 @@ class OmnigentClient:
         failed = snapshot.get("status") == "failed"
         error = snapshot.get("last_task_error") if failed else None
         if newer:
-            return TurnEnd(failed, error)
+            return TurnEnd(failed, error) if await self._answer_landed(out.session_id) else None
         # Without a newer item, `failed` may still be the previous turn's sticky status (before this turn's busy edge).
         return TurnEnd(True, error) if failed and (error or {}).get("code") == "runner_disconnected" else None
+
+    async def _answer_landed(self, session_id: str) -> bool:
+        """Whether the turn's final answer is among the items: the newest item is an assistant message, or nothing
+        newer lands within `turn_settle` seconds (a turn ending on a tool output or an error has no answer to wait for)."""
+        def newest(page: dict) -> dict:
+            return (page.get("data") or [{}])[0]
+
+        first = newest(await self.list_items(session_id, limit=1, order="desc"))
+        if last_assistant_text([first]) is not None:
+            return True
+        await asyncio.sleep(self.turn_settle)
+        again = newest(await self.list_items(session_id, limit=1, order="desc"))
+        return again.get("id") == first.get("id") or last_assistant_text([again]) is not None
 
     async def stream(self, session_id: str, *, idle_timeout: float | None = None) -> AsyncIterator[StreamEvent]:
         """Live SSE events of a session (no replay; reconcile with `get_session`). Ends on `[DONE]` or close; a stream

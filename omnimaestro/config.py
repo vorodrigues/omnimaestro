@@ -32,5 +32,7 @@ class Config:
     reviewing_timeout: float = 3600.0
     # Periodic reconcile tick (Symphony poll loop): dispatch what fits, re-check the turn ends of active cards.
     tick_interval: float = 30.0
+    # A turn whose newest item is not an assistant message counts as over only after this quiet time (see TURN_SETTLE).
+    turn_settle: float = 3.0
     # An owed email that keeps failing is retried with the backoff above for this long, then dropped (logged).
     email_retry_window: float = 24 * 3600.0

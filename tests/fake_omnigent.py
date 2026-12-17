@@ -20,7 +20,11 @@ Real-Omnigent semantics mirrored (refs relative to the installed `omnigent/` pac
 - runners are tracked and bound to sessions: a launch is refused while one is bound (`PATCH {runner_id: ""}` clears it,
   `retry_session` relaunches); their status says whether a runner is online (`fake.runners_come_online`);
 - PATCH merges labels;
-- a turn may end with a null `response_id` (`fake.reply(..., response_id=None)`).
+- a turn may end with a null `response_id` (`fake.reply(..., response_id=None)`);
+- claude-native publishes the Stop edge (idle) before its forwarder appends the final assistant message
+  (`fake.reply(..., answer_late=True)`, then `fake.land_answer`; seen live in Phase 14);
+- an interrupt leaves the pending elicitations in the snapshot (Omnigent resolves them `unanswered` about 30 s later,
+  which `fake.expire_elicitation` plays).
 `fake.drop_response(method, path)` applies the next such request and then closes the connection without an answer
 (an ambiguous failure for the client).
 """
@@ -137,6 +141,7 @@ class FakeOmnigent:
         self.interrupt_settles = True  # a delivered interrupt makes the session idle right after the ack
         self.runners_come_online = True  # a launched runner registers its tunnel
         self.dropped: set[tuple[str, str]] = set()
+        self.late: dict[str, dict] = {}  # session -> final assistant message not appended yet (`reply(answer_late=True)`)
         self.reformat_mirrors = False  # native mirrors come back with other spacing and one block per paragraph
         self.interrupt_edge_delay = 0.0  # seconds the runner edge after an interrupt takes (requests wait for it)
         # Requests are served one at a time, effects that follow an answer included: no request ever sees a state
@@ -155,15 +160,25 @@ class FakeOmnigent:
     def advance(self, seconds: float) -> None:
         self.clock += seconds
 
-    def reply(self, session_id: str, text: str, *, response_id: str | None | object = KEEP) -> None:
+    def reply(self, session_id: str, text: str, *, response_id: str | None | object = KEEP, answer_late: bool = False) -> None:
         """End the turn with an assistant message. The turn-end `session.status` idle carries the turn's
-        `resp_claude_*` id, or `response_id` (None: the Stop-edge id can be null, harnesses/claude_native/forwarder.py:250)."""
+        `resp_claude_*` id, or `response_id` (None: the Stop-edge id can be null, harnesses/claude_native/forwarder.py:250).
+        `answer_late`: the session goes idle first and the message lands only at `land_answer`."""
         item = {"id": "item_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
         session = self.sessions[session_id]
-        session["items"] = [*session.get("items", []), item]
-        session["updated_at"] = int(time.time())
+        if answer_late:
+            self.late[session_id] = item
+        else:
+            session["items"] = [*session.get("items", []), item]
+            session["updated_at"] = int(time.time())
         rid = session.get("active_response_id") or "resp_claude_" + uuid.uuid4().hex
         self._settle(session_id, rid if response_id is KEEP else response_id)
+
+    def land_answer(self, session_id: str) -> None:
+        """The forwarder appends the final assistant message of a turn that already went idle (`reply(answer_late=True)`)."""
+        session = self.sessions[session_id]
+        session["items"] = [*session.get("items", []), self.late.pop(session_id)]
+        session["updated_at"] = int(time.time())
 
     def _settle(self, session_id: str, response_id: str | None, status: str = "idle", error: dict | None = None) -> None:
         # The active-response cache is dropped on a non-running status (server/routes/_sessions/helpers.py:4958).

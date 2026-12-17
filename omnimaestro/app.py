@@ -34,8 +34,8 @@ def create_app(config: Config, projects: list[Project]) -> FastAPI:
             yield
             return
         # A long-lived client on the server's loop.
-        client = OmnigentClient(config.omnigent_url)
         state = app.state
+        client = OmnigentClient(state.config.omnigent_url, turn_settle=state.config.turn_settle)
         state.engine = Engine(state.registry, state.events, state.notifier, client, setup, state.config, tools)
         tools.route = state.engine.tool_call  # MCP calls go through the authority's inbox
         state.unsubscribe_notifier()  # the engine delivers the SPEC/PLAN submitted emails (owed until sent)
