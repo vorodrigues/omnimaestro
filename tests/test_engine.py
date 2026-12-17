@@ -407,6 +407,7 @@ def test_card_sessions_use_the_same_question_flow_for_tool_approvals(project, fa
             await until(lambda: vault.read_card("CARD-01").attention == "question")
             fake.sessions[generator]["pending_elicitations"].clear()
             await until(lambda: vault.read_card("CARD-01").attention == "none")
+            await until(lambda: "question_resolved" in kinds(app))  # published right after the file write
             assert kinds(app)[-4:] == ["question_asked", "question_answered", "question_asked", "question_resolved"]
 
     asyncio.run(scenario())

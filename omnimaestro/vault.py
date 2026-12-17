@@ -202,6 +202,8 @@ class Card:
     # `pending_message` holds the instructions owed to the generator session until they are delivered.
     review_start: int | None = None
     pending_message: str | None = None
+    # `pending_effect` names the Done/blocked transition whose email and vault commit are still owed.
+    pending_effect: str | None = None
 
     @property
     def current_evaluator(self) -> str | None:
@@ -210,7 +212,7 @@ class Card:
         return ids[-1] if len(ids) > (self.review_start or 0) else None
 
 
-ENGINE_FIELDS = ("review_start", "pending_message")  # card bookkeeping the agents never see
+ENGINE_FIELDS = ("review_start", "pending_message", "pending_effect")  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
 
 
@@ -323,6 +325,7 @@ def _read_card(path: Path) -> Card:
         question=meta.get("question"),
         review_start=meta.get("review_start"),
         pending_message=meta.get("pending_message"),
+        pending_effect=meta.get("pending_effect"),
     )
     _validate_card(path, card)
     return card
@@ -505,6 +508,17 @@ class PlanVault:
             card.updated_at = now()
             _atomic_write(path, _render_card(card))
             self._sync()
+            return card
+
+    def settle_card(self, card_id: str) -> Card:
+        """Clear `pending_effect` once its effects are delivered; engine bookkeeping, so allowed in Done too."""
+        with _LOCK:
+            path = self.card_path(card_id)
+            card = _read_card(path)
+            if card.pending_effect is not None:
+                card.pending_effect = None
+                _atomic_write(path, _render_card(card))
+                self._sync()
             return card
 
     def check_task(self, card_id: str, task_id: str) -> Card:

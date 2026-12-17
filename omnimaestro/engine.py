@@ -220,7 +220,8 @@ class Engine:
         self._starting: set[tuple] = set()  # cards/Plans whose session start is in flight (no double start)
         self._timers: dict[CardKey, asyncio.Task] = {}  # stage timeout of each active card
         self._jobs: set[asyncio.Task] = set()
-        self._handled: dict[str, str] = {}  # session -> last final message handled
+        self._handled: dict[str, str] = {}  # session -> last final message applied (or found stale)
+        self._inflight: set[tuple[str, str]] = set()  # (session, final message) being applied
 
     async def start(self) -> None:
         """Startup reconciliation (idempotent; the index was rebuilt from the files by the app).
@@ -235,11 +236,47 @@ class Engine:
         for row in cards:
             if row["column"] in ACTIVE_COLUMNS and row["attention"] != "blocked":
                 await self._reconcile_card(row)
+        for row in cards:  # a Done/blocked transition whose email and commit were cut short
+            if row["column"] == "done" or row["attention"] == "blocked":
+                key = (row["project"], row["plan_number"], row["id"])
+                card = await asyncio.to_thread(self.registry.plan_vault(key[0], key[1]).read_card, key[2])
+                if card.pending_effect:
+                    await self._settle(key, card)
         for plan in self.registry.index.plans():  # a Plan whose PR was never opened (failure or stop)
             own = [c for c in cards if (c["project"], c["plan_number"]) == (plan["project"], plan["number"])]
             if plan["stage"] == "execution" and own and all(c["column"] == "done" for c in own):
                 self._spawn(self._publish_plan(plan["project"], plan["number"]))
         await self.dispatch()
+        self._spawn(self._tick_loop())
+
+    async def _tick_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.config.tick_interval)
+            try:
+                await self._tick()
+            except Exception:
+                log.exception("Engine tick failed")
+
+    async def _tick(self) -> None:
+        """Dispatch what fits (a slot may have freed anywhere, e.g. a submitted SPEC or PLAN) and re-check the
+        current session of each active card for a final message not applied yet (e.g. after an Omnigent error)."""
+        await self.dispatch()
+        for row in self.registry.index.cards():
+            key = (row["project"], row["plan_number"], row["id"])
+            if row["column"] not in ACTIVE_COLUMNS or row["attention"] == "blocked" or key in self._starting:
+                continue
+            card = await asyncio.to_thread(self.registry.plan_vault(key[0], key[1]).read_card, key[2])
+            if card.column == "executing" and not card.pending_message:
+                session = card.generator_session_id
+            elif card.column == "reviewing" and not _verdict_recorded(card):
+                session = card.current_evaluator
+            else:
+                continue
+            if session:
+                try:
+                    await self._on_turn_end(session)
+                except OmnigentError as error:
+                    log.warning("%s PLAN-%03d %s: re-checking session %s failed: %s", *key, session, error)
 
     async def close(self) -> None:
         tasks = [*self._timers.values(), *self._jobs]
@@ -457,6 +494,7 @@ class Engine:
             self.watcher.unwatch(session)
         await asyncio.to_thread(self.registry.gits[project].reject_plan, vault)
         self._publish("plan_rejected", project, number, None, sessions=ids)
+        await self.dispatch()  # its active sessions freed their slots
 
     # --- Chat -------------------------------------------------------------------
 
@@ -740,23 +778,31 @@ class Engine:
         if owner is None:
             return
         final = _final_message(await self.client.get_session(session_id))
-        if final is None or self._handled.get(session_id) == final[0]:
+        if final is None or self._handled.get(session_id) == final[0] or (session_id, final[0]) in self._inflight:
             return
-        self._handled[session_id] = final[0]
+        self._inflight.add((session_id, final[0]))
         key = (owner.project, owner.plan, owner.card)
         handler = self._generator_done if owner.role == GENERATOR_ROLE else self._evaluator_done
         # Outside the watcher task: the transition may unwatch this very session.
         self._spawn(self._card_job(key, partial(self._turn_ended, key, session_id, final[0], handler)))
 
     async def _turn_ended(self, key: CardKey, session: str, item: str, handler) -> None:
-        """Card lock held: apply the final message only if it is still the session's latest (nothing was sent since)."""
+        """Card lock held: apply the final message only if it is still the session's latest (nothing was sent since).
+
+        The message counts as handled only once applied (or found stale): after a failure the next trigger or
+        tick tries again.
+        """
         try:
-            final = _final_message(await self.client.get_session(session))
-        except OmnigentError as error:
-            log.warning("%s PLAN-%03d %s: reading session %s failed; its turn end is ignored: %s", *key, session, error)
-            return
-        if final is not None and final[0] == item:
-            await handler(key, session, final[1])
+            try:
+                final = _final_message(await self.client.get_session(session))
+            except OmnigentError as error:
+                log.warning("%s PLAN-%03d %s: reading session %s failed; its turn end is checked again: %s", *key, session, error)
+                return
+            if final is not None and final[0] == item:
+                await handler(key, session, final[1])
+            self._handled[session] = item
+        finally:
+            self._inflight.discard((session, item))
 
     def _diverged(self, key: CardKey, role: str, divergences: list[str]) -> None:
         for divergence in divergences:
@@ -858,7 +904,7 @@ class Engine:
             if card.iteration < MAX_ITERATIONS:
                 card.column, card.pending_message = "executing", message(card)
             else:
-                card.attention = "blocked"
+                card.attention, card.pending_effect = "blocked", "card_blocked"
                 card.log.append(LogEntry(card.iteration, "blocked", blocked))
 
         card = await asyncio.to_thread(vault.update_card, card_id, back)
@@ -881,16 +927,14 @@ class Engine:
 
         def finish() -> Card:
             git.commit_vault(vault, "card_merged", card_id)
-            card = vault.update_card(card_id, _set(column="done"))
-            git.commit_vault(vault, "card_done", card_id)
-            return card
+            return vault.update_card(card_id, _set(column="done", pending_effect="card_done"))
 
         card = await asyncio.to_thread(finish)
         self._disarm(key)
         for session in filter(None, [card.generator_session_id, *card.evaluator_session_ids]):
             self.watcher.unwatch(session)
-        self.notifier.card_done(project, number, card)
         self._publish("card_done", project, number, card_id, commit=merge.commit)
+        await self._settle(key, card)
         self._spawn(self._publish_plan(project, number))
         await self.dispatch()
 
@@ -901,21 +945,36 @@ class Engine:
         reason = reason.strip()
 
         def mutate(card: Card) -> None:
-            card.attention = "blocked"
+            card.attention, card.pending_effect = "blocked", "card_blocked"
             card.log.append(LogEntry(card.iteration, "blocked", reason))
 
         await self._blocked(key, await asyncio.to_thread(vault.update_card, card_id, mutate), reason)
 
     async def _blocked(self, key: CardKey, card: Card, reason: str) -> None:
-        """After the card was written blocked: commit, notify and dispatch (a slot is free)."""
+        """After the card was written blocked (with its owed effects): email, commit and dispatch (a slot is free)."""
         project, number, card_id = key
-        vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
-        await asyncio.to_thread(git.commit_vault, vault, "card_blocked", card_id)
         self._disarm(key)
         log.warning("%s PLAN-%03d %s blocked: %s", *key, reason)
-        self.notifier.card_blocked(project, number, card, reason)
         self._publish("card_blocked", project, number, card_id, reason=reason)
+        await self._settle(key, card)
         await self.dispatch()
+
+    async def _settle(self, key: CardKey, card: Card) -> None:
+        """Deliver the effects a Done/blocked write left owed (`pending_effect`): the email, then the vault commit
+        together with clearing the marker. Also run at startup, so delivery is at least once."""
+        project, number, card_id = key
+        vault, git = self.registry.plan_vault(project, number), self.registry.gits[project]
+        transition = card.pending_effect
+        if transition == "card_blocked":
+            self.notifier.card_blocked(project, number, card, next(e.text for e in reversed(card.log) if e.kind == "blocked"))
+        else:
+            self.notifier.card_done(project, number, card)
+
+        def commit() -> None:
+            vault.settle_card(card_id)
+            git.commit_vault(vault, transition, card_id)
+
+        await asyncio.to_thread(commit)
 
     async def _publish_plan(self, project: str, number: int) -> None:
         """With every card in Done: push the Plan branch and open its PR, retried with backoff (and at startup)."""

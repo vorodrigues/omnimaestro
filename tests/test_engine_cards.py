@@ -12,6 +12,7 @@ from fake_omnigent import HOST_ID
 from omnimaestro.agent_context import evaluator_message, generator_message, planner_message, rebase_message, rejection_message, retry_message, specifier_message
 from omnimaestro.agents import EVALUATOR, GENERATOR
 from omnimaestro.engine import EngineError, SessionStartError, _set, parse_final_json
+from omnimaestro.omnigent import OmnigentError
 from omnimaestro.vault import LogEntry
 from test_gitops import FakePullRequests
 from test_engine import (  # noqa: F401 (fixtures)
@@ -246,7 +247,7 @@ def test_a_rejection_then_an_approval_reuses_the_generator_creates_two_evaluator
                 (1, "generator", None, "Second try."), (1, "evaluator", "approved", "Verdict: approved."),
             ]
             assert card_emails(smtp_sink) == [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 done: A"]
-            assert out(project, "log", "-2", "--format=%s", "omnimaestro/plan-001").splitlines() == ["PLAN-001: CARD-01 done", "PLAN-001: CARD-01 merged"]
+            await until(lambda: out(project, "log", "-2", "--format=%s", "omnimaestro/plan-001").splitlines() == ["PLAN-001: CARD-01 done", "PLAN-001: CARD-01 merged"])
             assert kinds(app).count("card_rejected") == 1
 
     asyncio.run(scenario())
@@ -273,7 +274,7 @@ def test_three_rejections_block_the_card_with_one_email_and_retry_resets_iterati
             assert len(messages(fake, generator)) == 3  # nothing sent after the third rejection
             [email] = [m for m in smtp_sink.messages if " CARD-" in m["Subject"]]
             assert email["Subject"] == f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 blocked: A" and reason in email.get_content()
-            assert out(project, "log", "-1", "--format=%s", "omnimaestro/plan-001") == "PLAN-001: CARD-01 blocked"
+            await until(lambda: out(project, "log", "-1", "--format=%s", "omnimaestro/plan-001") == "PLAN-001: CARD-01 blocked")
             assert kinds(app).count("card_blocked") == 1
             assert engine.active_sessions() == 1  # only CARD-03: a blocked card frees its slot
 
@@ -621,7 +622,7 @@ def test_a_restart_while_the_next_evaluator_is_starting_never_applies_the_previo
             engine = app.state.engine
             # The previous evaluator ends a turn again (its verdict is still its last message): ignored.
             engine.watcher.watch(first)
-            await until(lambda: engine._handled.get(first) is not None)
+            await until(lambda: any(session == first for session, _ in engine._inflight))  # waits for the card lock
             await asyncio.sleep(0.2)
             assert vault.read_card("CARD-01").iteration == 1
             before = len([r for r in fake.calls("POST", "/v1/sessions") if r.json["agent_id"] == app.state.omnigent.agent_ids[EVALUATOR]])
@@ -861,3 +862,137 @@ def test_a_transient_omnigent_error_at_the_startup_check_keeps_the_card_watched_
 
     asyncio.run(second_run())
     assert len(fake.calls("POST", "/v1/sessions")) == sessions + 1  # only the evaluator: the generator was not redispatched
+
+
+@pytest.mark.parametrize("frees", ["spec_submit", "plan_submit", "reject"])
+def test_a_slot_freed_by_another_plan_dispatches_the_backlog(project, fake, frees):
+    async def scenario():
+        async with running(project.parent, fake, "--max-concurrent-agents", "1", tick_interval=0.1) as app:
+            engine = app.state.engine
+            first = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+            await mcp(app, first.read_spec().session_id, "spec_submit", SPEC_BODY)
+            await engine.approve(PROJECT, 1, "SPEC")
+            await mcp(app, first.read_plan().session_id, "plan_submit", DAG_PLAN)
+            second = await engine.create_plan(PROJECT, "Second", "Plan two.")  # its specifier holds the only slot
+            if frees == "plan_submit":
+                await mcp(app, second.read_spec().session_id, "spec_submit", SPEC_BODY)
+                await engine.approve(PROJECT, 2, "SPEC")  # now its planner holds it
+            await engine.approve(PROJECT, 1, "PLAN")
+            await asyncio.sleep(0.3)
+            assert card_events(app, "card_dispatched") == [] and engine.active_sessions() == 1
+
+            if frees == "spec_submit":
+                await mcp(app, second.read_spec().session_id, "spec_submit", SPEC_BODY)
+            elif frees == "plan_submit":
+                await mcp(app, second.read_plan().session_id, "plan_submit", DAG_PLAN)
+            else:
+                await engine.reject(PROJECT, 2)
+            await assigned(app, "CARD-01")
+            assert card_events(app, "card_dispatched") == ["CARD-01"] and first.read_card("CARD-01").column == "executing"
+
+    asyncio.run(scenario())
+
+
+def test_a_transient_omnigent_error_when_reading_a_turn_end_does_not_lose_the_final_json(project, fake, caplog):
+    caplog.set_level(logging.WARNING, logger="omnimaestro.engine")
+
+    async def scenario():
+        async with running(project.parent, fake, tick_interval=0.1) as app:
+            engine, loop = app.state.engine, asyncio.get_running_loop()
+            vault = await to_backlog(app, fake)
+            generator = await assigned(app, "CARD-01")
+            get_session, failing_until = engine.client.get_session, [0.0]
+
+            async def flaky(session_id, *, include_items=True):
+                if session_id == generator and include_items and loop.time() < failing_until[0]:
+                    raise OmnigentError(f"Omnigent GET /v1/sessions/{session_id} failed: transient")
+                return await get_session(session_id, include_items=include_items)
+
+            engine.client.get_session = flaky
+            failing_until[0] = loop.time() + 0.4  # every read of the turn end fails for a moment
+            await generate(app, fake, vault, "CARD-01")
+            await assigned(app, "CARD-01", "evaluator")  # well before any stage timeout
+            assert vault.read_card("CARD-01").column == "reviewing"
+            assert "transient" in caplog.text
+
+    asyncio.run(scenario())
+
+
+def crash_on(app, transition: str) -> None:
+    """The app "crashes" at the first side effect of a Done/blocked `transition`: its email or its vault commit."""
+    git = app.state.registry.gits[PROJECT]
+    commit = git.commit_vault
+
+    def crash(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    def commit_or_crash(plan, name, card_id=None):
+        return crash() if name == transition else commit(plan, name, card_id)
+
+    setattr(app.state.notifier, transition, crash)
+    git.commit_vault = commit_or_crash
+
+
+def commits(project) -> list[str]:
+    return out(project, "log", "--format=%s", "omnimaestro/plan-001").splitlines()
+
+
+def test_a_crash_between_the_blocked_write_and_its_effects_is_completed_at_restart_once(project, fake, smtp_sink):
+    async def first_run():
+        async with running(project.parent, fake, *smtp_args(smtp_sink), executing_timeout=0.3) as app:
+            crash_on(app, "card_blocked")
+            vault = await to_backlog(app, fake)
+            await until(lambda: all(vault.read_card(card).attention == "blocked" for card in ("CARD-01", "CARD-03")))
+            await asyncio.sleep(0.2)
+            return vault
+
+    vault = asyncio.run(first_run())
+    assert card_emails(smtp_sink) == [] and not [c for c in commits(project) if c.endswith("blocked")]
+
+    blocked = [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 blocked: A", f"[Omnimaestro] {PROJECT} PLAN-001 CARD-03 blocked: C"]
+
+    async def restart():
+        async with running(project.parent, fake, *smtp_args(smtp_sink)):
+            await until(lambda: sorted(card_emails(smtp_sink)) == blocked)
+            await until(lambda: sorted(c for c in commits(project) if c.endswith("blocked")) == ["PLAN-001: CARD-01 blocked", "PLAN-001: CARD-03 blocked"])
+
+    asyncio.run(restart())
+
+    async def third_run():
+        async with running(project.parent, fake, *smtp_args(smtp_sink)):
+            await asyncio.sleep(0.3)
+
+    asyncio.run(third_run())
+    assert sorted(card_emails(smtp_sink)) == blocked
+    assert len([c for c in commits(project) if c.endswith("blocked")]) == 2
+    assert vault.read_card("CARD-01").pending_effect is None
+
+
+def test_a_crash_between_the_done_write_and_its_effects_is_completed_at_restart_once(project, fake, smtp_sink):
+    async def first_run():
+        async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
+            vault = await to_backlog(app, fake)
+            await assigned(app, "CARD-01")
+            crash_on(app, "card_done")
+            await finish(app, fake, vault, "CARD-01")
+            await asyncio.sleep(0.2)
+            return vault
+
+    vault = asyncio.run(first_run())
+    assert card_emails(smtp_sink) == [] and "PLAN-001: CARD-01 done" not in commits(project)
+
+    async def restart():
+        async with running(project.parent, fake, *smtp_args(smtp_sink)) as app:
+            await until(lambda: card_emails(smtp_sink) == [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 done: A"])
+            await until(lambda: "PLAN-001: CARD-01 done" in commits(project))
+            await assigned(app, "CARD-02")  # its dependency is Done
+
+    asyncio.run(restart())
+
+    async def third_run():
+        async with running(project.parent, fake, *smtp_args(smtp_sink)):
+            await asyncio.sleep(0.3)
+
+    asyncio.run(third_run())
+    assert card_emails(smtp_sink) == [f"[Omnimaestro] {PROJECT} PLAN-001 CARD-01 done: A"]
+    assert commits(project).count("PLAN-001: CARD-01 done") == 1 and vault.read_card("CARD-01").pending_effect is None

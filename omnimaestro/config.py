@@ -30,3 +30,5 @@ class Config:
     # A card that stays longer than this in a stage (without a pending question) is blocked.
     executing_timeout: float = 4 * 3600.0
     reviewing_timeout: float = 3600.0
+    # Periodic reconcile tick (Symphony poll loop): dispatch what fits, re-check the turn ends of active cards.
+    tick_interval: float = 30.0
