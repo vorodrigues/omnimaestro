@@ -4,7 +4,7 @@
     uv run python tests/ui_demo.py live DIR PORT     # the engine on the fake Omnigent; `with-remote` and `gamma`
 
 DIR must not exist. The index and worktrees go to DIR/xdg-state, git ignores the user's config. In `live`, play an
-agent through MCP: `curl -X POST :PORT/mcp -H 'X-Omnimaestro-Session: <session_id from /api/board>' -d <tools/call>`.
+agent through MCP: `curl -X POST :PORT/mcp -H 'X-Omnimaestro-Session: <session_id from /api/board>' -d <tools/call>`; end its turn with `POST :PORT/demo/reply {session, text}`, ask a question with `POST :PORT/demo/ask {session}`.
 """
 
 import asyncio
@@ -65,6 +65,29 @@ async def serve(app, port: int) -> None:
     await uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="off", log_level="warning")).serve()
 
 
+def fake_controls(app, fake) -> None:
+    """`POST /demo/reply {session, text}` ends the session's turn with that assistant message; `POST /demo/ask {session}`
+    gives it a pending AskUserQuestion (the fake's hooks, for playing agents from the browser checks)."""
+    from fastapi import Body
+
+    question = {"mode": "form", "message": "Claude has a question", "tool_name": "AskUserQuestion", "ask_user_question": {"questions": [
+        {"question": "Which catalog should the tables use?", "header": "Catalog", "multiSelect": False,
+         "options": [{"label": "main", "description": "The shared catalog"}, {"label": "dev", "description": "A sandbox"}]}]}}
+
+    def reply(body: dict = Body(...)) -> dict:
+        fake.reply(body["session"], body["text"])
+        return {}
+
+    def ask(body: dict = Body(...)) -> dict:
+        elicitation = {"elicitation_id": f"elicit_demo_{len(fake.requests)}", "params": question}
+        fake.sessions[body["session"]]["pending_elicitations"].append(elicitation)
+        return elicitation
+
+    for path, handler in (("/demo/reply", reply), ("/demo/ask", ask)):
+        app.add_api_route(path, handler, methods=["POST"])
+        app.router.routes.insert(0, app.router.routes.pop())  # ahead of the UI mount at `/`
+
+
 async def live(root: Path, port: int) -> None:
     from fake_omnigent import FakeOmnigent
     from test_core import running
@@ -76,6 +99,7 @@ async def live(root: Path, port: int) -> None:
     print(f"fake Omnigent at {fake.url}", flush=True)
     try:
         async with running(root, fake, "--port", str(port), tick_interval=1.0) as app:
+            fake_controls(app, fake)
             print(f"UI at http://127.0.0.1:{port}", flush=True)
             await serve(app, port)
     finally:

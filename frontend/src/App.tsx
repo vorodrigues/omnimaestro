@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type Board as BoardData, DEFAULT_FILTERS, type Filters, fetchBoard, fetchProjects } from "./api";
 import Board, { type Selection } from "./Board";
+import CardModal from "./CardModal";
 import FilterBar from "./FilterBar";
 
 // The card of the deep link `/?project=<name>&plan=<nnn>&card=<SPEC|PLAN|CARD-kk>` (the detail modal opens on it).
@@ -37,14 +38,22 @@ export default function App() {
 
   // Live updates: the event snapshots are unfiltered, so any state change triggers a filtered refetch
   // (also on `ready`, which follows every reconnection and covers the events missed meanwhile).
+  // The open card's modal reads its detail again on every event of its Plan (and on `ready`), so Approve and
+  // Regenerate always carry the version on screen.
+  const [planTick, setPlanTick] = useState(0);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   useEffect(() => {
     let timer: number | undefined;
     const source = new EventSource("/api/events");
-    source.onmessage = () => {
+    source.onmessage = (message) => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => refreshRef.current(), 100);
+      const event = JSON.parse(message.data) as { kind: string; project?: string; plan?: number };
+      const open = selectedRef.current;
+      if (open && (event.kind === "ready" || (event.project === open.project && event.plan === open.plan))) setPlanTick((n) => n + 1);
     };
     return () => {
       window.clearTimeout(timer);
@@ -62,6 +71,10 @@ export default function App() {
     window.history.pushState(null, "", link);
     setSelected(selection);
   };
+  const close = useCallback(() => {
+    window.history.pushState(null, "", "/");
+    setSelected(null);
+  }, []);
 
   return (
     <div className="app">
@@ -91,6 +104,11 @@ export default function App() {
         !error && <p className="loading">Loading the board...</p>
       ) : (
         <Board board={board} allProjects={allProjects} filters={filters} selected={selected} onSelect={select} onChanged={refresh} />
+      )}
+      {selected && (
+        <CardModal
+          key={`${selected.project}/${selected.plan}/${selected.card}`} selection={selected} tick={planTick} onClose={close} onChanged={refresh}
+        />
       )}
     </div>
   );

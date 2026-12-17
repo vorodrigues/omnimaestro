@@ -41,11 +41,11 @@ export function PlanForm({ project, ...props }: FormProps & { project: string })
       <h3>New Plan in {project}</h3>
       <label className="field">
         <span>Title</span>
-        <input className="input" name="title" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
+        <input className="input" name="title" autoComplete="off" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
       </label>
       <label className="field">
         <span>Initial description</span>
-        <textarea className="input" name="description" rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
+        <textarea className="input" name="description" autoComplete="off" rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
       </label>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="actions">
@@ -73,11 +73,11 @@ export function ProjectForm(props: FormProps) {
       <h3>New Project</h3>
       <label className="field">
         <span>Name</span>
-        <input className="input" name="name" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+        <input className="input" name="name" autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
       </label>
       <label className="field">
         <span>Remote</span>
-        <input className="input" name="remote" value={remote} onChange={(e) => setRemote(e.target.value)} placeholder="git@github.com:owner/repo.git" />
+        <input className="input" name="remote" autoComplete="url" value={remote} onChange={(e) => setRemote(e.target.value)} placeholder="git@github.com:owner/repo.git" />
       </label>
       <div className="modes" role="radiogroup" aria-label="How to create the Project">
         <label className="check">

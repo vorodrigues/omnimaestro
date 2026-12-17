@@ -94,3 +94,72 @@ export const createProject = (name: string, remote: string, mode: "create" | "cl
 
 export const createPlan = (project: string, title: string, description: string) =>
   post<PlanView>(`/api/projects/${encodeURIComponent(project)}/plans`, { title, description });
+
+// --- Card detail (the modal): `GET C`, its actions, chat and terminal (C = cardPath) ---
+
+type Selection = { project: string; plan: number; card: string };
+
+export type AskedQuestion = {
+  question: string;
+  header?: string;
+  multiSelect?: boolean;
+  options?: { label: string; description?: string }[];
+};
+
+// A pending agent question: the Omnigent elicitation as received (AskUserQuestion, or a tool approval without questions).
+export type Question = {
+  session_id: string;
+  elicitation_id: string;
+  params: { message?: string; ask_user_question?: { questions?: AskedQuestion[] } } & Record<string, unknown>;
+};
+
+export type Detail = Omit<Item, "questions"> & {
+  questions: Question[];
+  held_answers: { elicitation_id: string; question: string; answered_at: string }[];
+  role: string;
+  description: string | null;
+  session_ids: string[];
+  // SPEC / PLAN
+  body?: string;
+  // Phase cards
+  depends_on?: string[];
+  branch?: string | null;
+  references?: string;
+  tasks?: { id: string; text: string; done: boolean }[];
+  criteria?: { id: string; text: string; result: "passed" | "failed" | null; evidence: string | null }[];
+  log?: { iteration: number; kind: string; text: string; verdict: string | null }[];
+};
+
+// An Omnigent session item (GET /v1/sessions/{id}/items).
+export type ChatItem = {
+  id: string;
+  type: string; // message | function_call | function_call_output | reasoning | error ...
+  role?: string;
+  content?: { type: string; text?: string }[] | string;
+  name?: string;
+  arguments?: string;
+  message?: string;
+  code?: string;
+};
+
+export const cardPath = ({ project, plan, card }: Selection) =>
+  `/api/projects/${encodeURIComponent(project)}/plans/${plan}/cards/${encodeURIComponent(card)}`;
+
+export const fetchCard = (s: Selection) => request<Detail>(cardPath(s));
+
+export const approve = (s: Selection, expected_updated_at: string, edits: string | null) =>
+  post<Detail>(`${cardPath(s)}/approve`, { expected_updated_at, edits });
+
+export const regenerate = (s: Selection, expected_updated_at: string, edits: string | null, instructions: string) =>
+  post<Detail>(`${cardPath(s)}/regenerate`, { expected_updated_at, edits, instructions });
+
+export const rejectPlan = (s: Selection) => post<unknown>(`/api/projects/${encodeURIComponent(s.project)}/plans/${s.plan}/reject`, {});
+
+export const answer = (s: Selection, elicitation_id: string, action: "accept" | "decline", content: Record<string, string | string[]> | null) =>
+  post<Detail>(`${cardPath(s)}/answer`, { elicitation_id, action, content });
+
+export const retry = (s: Selection, instructions: string) => post<Detail>(`${cardPath(s)}/retry`, { instructions: instructions.trim() || null });
+
+export const sendChat = (s: Selection, text: string) => post<{ session_id: string }>(`${cardPath(s)}/chat`, { text });
+
+export const fetchChat = (s: Selection) => request<{ session_id: string; items: ChatItem[] }>(`${cardPath(s)}/chat`);

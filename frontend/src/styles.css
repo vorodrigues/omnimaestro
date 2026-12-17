@@ -203,3 +203,156 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .hidden-projects { margin-top: 16px; padding: 12px; border-radius: var(--radius-xl); background: var(--card); border: 1px dashed var(--border); }
 .hidden-projects h2 { font-size: var(--text-sm); font-weight: 500; margin: 0 0 6px; color: var(--muted-foreground); }
 .hidden-project { display: flex; gap: 12px; align-items: center; padding: 2px 0; }
+
+/* App shell (index-*.css `.app-shell`: the dark default theme paints a purple gradient behind the shell). */
+.app { min-height: 100vh; }
+.dark .app {
+  background: radial-gradient(#6428b41f, #0000 50%), radial-gradient(at 80% 20%, #501e8c14, #0000 45%), linear-gradient(145deg, #1a0e2d, #0e1418, #130e1b);
+  background-attachment: fixed;
+}
+
+/* More button variants (button-*.js: destructive; sizes sm h-7 rounded-md, icon-lg size-9). */
+.btn.destructive { background: color-mix(in oklab, var(--destructive) 10%, transparent); color: var(--destructive); border-color: transparent; }
+.btn.destructive:hover { background: color-mix(in oklab, var(--destructive) 20%, transparent); }
+.dark .btn.destructive { background: color-mix(in oklab, var(--destructive) 20%, transparent); border-color: transparent; }
+.dark .btn.destructive:hover { background: color-mix(in oklab, var(--destructive) 30%, transparent); }
+.btn.destructive:focus-visible { border-color: color-mix(in oklab, var(--destructive) 40%, transparent); box-shadow: 0 0 0 3px color-mix(in oklab, var(--destructive) 20%, transparent); }
+.btn.sm { height: 28px; padding: 0 10px; border-radius: var(--radius-md); }
+.btn.icon { width: 36px; height: 36px; padding: 0; font-size: 16px; }
+
+/* Dialog (dialog-*.js: overlay bg-background/60 backdrop-blur-xs; content rounded-[30px] bg-popover p-6 gap-4 shadow-dialog;
+   title 600 1.25em leading-32px; close = ghost icon-lg at top-5 right-6; footer flex justify-end gap-2). */
+.dialog-overlay {
+  position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 1rem;
+  background: color-mix(in oklab, var(--background) 60%, transparent); backdrop-filter: blur(4px);
+  animation: fade-in 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.dialog-overlay.nested { z-index: 60; }
+.dialog {
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; box-sizing: border-box; width: 100%; max-width: 384px;
+  padding: 24px; border-radius: 30px; background: var(--popover); color: var(--popover-foreground); font-size: var(--text-ui);
+  box-shadow: var(--shadow-dialog); backdrop-filter: blur(24px); outline: none; animation: zoom-in 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes zoom-in { from { opacity: 0; transform: scale(0.95); } }
+.dialog-header { display: flex; flex-direction: column; gap: 8px; }
+.dialog-title { margin: 0; min-height: 32px; padding-right: 40px; font-size: 1.25em; line-height: 32px; font-weight: 600; }
+.dialog-description { margin: 0; color: var(--muted-foreground); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.dialog-close { position: absolute; top: 20px; right: 24px; }
+.dialog-footer { display: flex; justify-content: flex-end; gap: 8px; }
+
+.card-modal { max-width: min(1040px, 100%); height: min(88vh, 920px); display: flex; flex-direction: column; }
+.card-modal .card-id { font-family: var(--font-mono); font-size: 0.85em; }
+
+/* Tabs (relativeTime-*.js tabs-list default: bg-muted rounded-lg p-[3px] h-8; trigger rounded-md px-1.5 font-medium
+   text-foreground/60, active bg-background text-foreground shadow-sm; dark active border-input bg-input/30). */
+.tabs-list { display: inline-flex; align-self: flex-start; height: 32px; box-sizing: border-box; padding: 3px; gap: 0; border-radius: var(--radius-lg); background: var(--muted); }
+.tabs-trigger {
+  height: calc(100% - 1px); padding: 2px 10px; border: 1px solid transparent; border-radius: var(--radius-md); background: transparent;
+  font-weight: 500; color: color-mix(in oklab, var(--foreground) 60%, transparent); cursor: pointer; white-space: nowrap; transition: all 0.15s;
+}
+.tabs-trigger:hover { color: var(--foreground); }
+.tabs-trigger[data-active] { background: var(--background); color: var(--foreground); box-shadow: 0 1px 2px rgb(0 0 0 / 0.08); }
+.dark .tabs-trigger { color: var(--muted-foreground); }
+.dark .tabs-trigger[data-active] { border-color: var(--input); background: color-mix(in oklab, var(--input) 30%, transparent); color: var(--foreground); }
+.tabs-trigger:focus-visible { outline: 1px solid var(--ring); box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 50%, transparent); }
+.tab-panel { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+.tab-panel[data-tab="chat"], .tab-panel[data-tab="terminal"] { overflow: hidden; }
+.empty-state { padding: 24px 0; }
+.session-line { margin: 0; }
+
+/* Alerts (index-*.js alert: rounded-lg border px-2.5 py-2 bg-card; destructive text-destructive; title font-medium). */
+.alert { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.alert-title { font-weight: 500; }
+.alert-description { color: var(--muted-foreground); white-space: pre-wrap; }
+.alert.destructive, .alert.destructive .alert-title { color: var(--destructive); }
+.alert.destructive { border-color: color-mix(in oklab, var(--destructive) 40%, transparent); }
+.alert.destructive .alert-description { color: color-mix(in oklab, var(--destructive) 90%, transparent); }
+.alert.warning { border-color: color-mix(in oklab, var(--warning) 50%, transparent); }
+.alert.question { border-color: color-mix(in oklab, var(--info) 50%, transparent); }
+.alert.question .alert-title { color: var(--info); }
+.alert.info { border-color: color-mix(in oklab, var(--sidebar-active-foreground) 40%, transparent); }
+.alert.info .alert-title { color: var(--sidebar-active-foreground); }
+.alert .field, .details .field { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.alert .field > span, .details .field > span { font-size: var(--text-sm); font-weight: 500; color: var(--muted-foreground); }
+.alert .actions, .details .actions { display: flex; gap: 8px; margin-top: 4px; }
+
+/* Details */
+.details { display: flex; flex-direction: column; gap: 16px; padding-bottom: 8px; }
+.details section { display: flex; flex-direction: column; gap: 8px; }
+.details h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.prose { margin: 0; white-space: pre-wrap; }
+.doc, .doc-editor { font-family: var(--font-mono); font-size: var(--text-sm); line-height: 1.6; }
+.doc { margin: 0; padding: 12px 14px; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+textarea.input.doc-editor { min-height: 360px; padding: 12px 14px; }
+.meta { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+.meta dt { color: var(--muted-foreground); }
+.meta dd { margin: 0; }
+.checklist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.checklist li { display: flex; gap: 8px; align-items: flex-start; }
+.checklist li input { margin-top: 2px; }
+.checklist li[data-done] > span { color: var(--muted-foreground); }
+.item-id { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--muted-foreground); }
+.badge.result { min-width: 52px; justify-content: center; text-transform: capitalize; }
+.badge.result.passed { background: color-mix(in oklab, var(--success) 14%, transparent); color: var(--success); }
+.badge.result.failed { background: color-mix(in oklab, var(--destructive) 12%, transparent); color: var(--destructive); }
+.badge.result.pending { color: var(--muted-foreground); }
+.evidence { margin-top: 2px; color: var(--muted-foreground); font-size: var(--text-sm); white-space: pre-wrap; }
+.log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.log li { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.log li[data-kind="blocked"] { border-color: color-mix(in oklab, var(--destructive) 40%, transparent); }
+.log-kind { font-weight: 500; text-transform: capitalize; }
+.log-text { flex-basis: 100%; white-space: pre-wrap; color: var(--muted-foreground); }
+
+/* Question form (Omnigent's AskUserQuestion card: option rows, a free text field). */
+.answer-form { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+.asked { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; border: none; }
+.asked legend { padding: 0; margin-bottom: 6px; font-weight: 500; }
+.option { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); cursor: pointer; }
+.option:hover { background: var(--muted); }
+.option[data-selected] { border-color: var(--ring); }
+.option input { margin-top: 2px; }
+.option-label { font-weight: 500; }
+.held { font-size: var(--text-sm); }
+
+/* Chat (index-*.js message bubbles: user = ml-auto rounded-2xl bg-muted px-3 py-2 ring-1 ring-border/60, assistant =
+   plain text; composer = bordered rounded surface with the send button bottom-right). */
+.chat { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 8px 4px; }
+.msg { display: flex; max-width: 95%; min-width: 0; }
+.msg-body { white-space: pre-wrap; word-break: break-word; min-width: 0; }
+.msg.user { margin-left: auto; justify-content: flex-end; max-width: min(640px, 95%); }
+.msg.user .msg-body {
+  padding: 8px 12px; border-radius: 16px; background: var(--muted); color: var(--foreground);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--border) 60%, transparent);
+}
+.msg.user.pending { opacity: 0.6; }
+.msg.assistant { max-width: 720px; }
+.msg.error { color: var(--destructive); }
+.tool-row { color: var(--muted-foreground); font-size: var(--text-sm); }
+.tool-row summary { cursor: pointer; }
+.tool-name { font-family: var(--font-mono); }
+.tool-row pre { margin: 6px 0 0; padding: 8px; overflow-x: auto; white-space: pre-wrap; border-radius: var(--radius-md); background: var(--muted); font-family: var(--font-mono); }
+.working { color: var(--muted-foreground); animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.4; } }
+.composer {
+  display: flex; flex-direction: column; gap: 4px; padding: 10px 10px 8px 12px; border: 1px solid var(--border); border-radius: 14px;
+  background: var(--card-solid); box-shadow: var(--shadow-card);
+}
+.composer:focus-within { border-color: var(--border-strong); }
+.composer-input { border: none; outline: none; resize: none; background: transparent; padding: 2px 0; min-height: 40px; font-size: var(--text-ui); }
+.composer-input::placeholder { color: var(--muted-foreground); }
+.composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.btn.send { width: 28px; height: 28px; padding: 0; border-radius: var(--radius-md); font-size: 15px; }
+
+/* Terminal (TerminalView-*.css / *.js: xterm.js, Omnigent's terminal theme). */
+.terminal { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.terminal-bar { display: flex; align-items: center; gap: 8px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--status-gray); }
+.dot.open { background: var(--success); }
+.dot.closed { background: var(--destructive); }
+.terminal-host { flex: 1; min-height: 320px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: #fff; overflow: hidden; }
+.dark .terminal-host { background: #131517; }
+
+.omnigent-tab { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; padding: 8px 0; }
+.omnigent-tab p { margin: 0; }
