@@ -120,7 +120,9 @@ def main() -> None:
 
         seed_static(root)
         print(f"UI at http://127.0.0.1:{port}", flush=True)
-        asyncio.run(serve(create_app(parse_config(["--root", str(root), "--port", str(port)]), discover_projects(root)), port))
+        # No Omnigent behind the static board: an unreachable URL, so nothing ever reaches a real server (default :6767).
+        config = parse_config(["--root", str(root), "--port", str(port), "--omnigent-url", "http://127.0.0.1:9"])
+        asyncio.run(serve(create_app(config, discover_projects(root)), port))
     else:
         asyncio.run(live(root, port))
 
