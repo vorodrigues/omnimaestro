@@ -170,18 +170,18 @@ def test_send_message(fake, tmp_path):
 def test_snapshot_items_and_final_text(fake, tmp_path):
     session_id = new_session(fake, tmp_path)
     items = [
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "working"}]},
-        {"type": "function_call", "name": "mcp__plugin_omnimaestro-generator_omnimaestro__card_submit", "arguments": "{}", "call_id": "c1"},
-        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": '{"status": '}, {"type": "output_text", "text": '"completed"}'}]},
+        {"id": "i1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+        {"id": "i2", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "working"}]},
+        {"id": "i3", "type": "function_call", "name": "mcp__plugin_omnimaestro-generator_omnimaestro__card_submit", "arguments": "{}", "call_id": "c1"},
+        {"id": "i4", "type": "function_call_output", "call_id": "c1", "output": "ok"},
+        {"id": "i5", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": '{"status": '}, {"type": "output_text", "text": '"completed"}'}]},
     ]
     fake.sessions[session_id]["items"] = items
     snapshot = call(fake, lambda c: c.get_session(session_id))
     assert snapshot["items"] == items
     assert fake.calls("GET", f"/v1/sessions/{session_id}")[0].query == {"include_items": ["true"]}
     page = call(fake, lambda c: c.list_items(session_id, limit=10, after="i1"))
-    assert page["data"] == items
+    assert page["data"] == items[1:] and (page["first_id"], page["last_id"], page["has_more"]) == ("i2", "i5", False)
     assert fake.calls("GET", f"/v1/sessions/{session_id}/items")[0].query == {"limit": ["10"], "order": ["asc"], "after": ["i1"]}
     assert json.loads(last_assistant_text(page["data"])) == {"status": "completed"}
     assert last_assistant_text(items[:1]) is None
@@ -251,8 +251,9 @@ def test_list_and_resolve_elicitations(fake, tmp_path):
     assert call(fake, lambda c: c.resolve_elicitation(session_id, "elicit_claude_1", {"Which color?": "Green (free text)"})) is True
     assert fake.calls("POST", path)[0].json == {"action": "accept", "content": {"Which color?": "Green (free text)"}}
     assert call(fake, lambda c: c.pending_elicitations(session_id)) == []
-    # Already resolved (404, or 409 on a race) is benign.
-    assert call(fake, lambda c: c.resolve_elicitation(session_id, "elicit_claude_1", {"Which color?": "Red"})) is False
+    # Like Omnigent, an already resolved (or unknown) id is accepted too: True never means it was pending.
+    assert call(fake, lambda c: c.resolve_elicitation(session_id, "elicit_claude_1", {"Which color?": "Red"})) is True
+    assert call(fake, lambda c: c.resolve_elicitation("missing", "elicit_claude_1", {"Which color?": "Red"})) is False  # session gone
     fake.script("POST", path, 409, {"error": {"code": "conflict", "message": "already resolved"}})
     assert call(fake, lambda c: c.resolve_elicitation(session_id, "elicit_claude_1", action="cancel")) is False
     assert fake.calls("POST", path)[-1].json == {"action": "cancel"}

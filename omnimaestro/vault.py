@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -29,6 +29,8 @@ ATTENTIONS = ("none", "question", "blocked")
 RESULTS = ("passed", "failed")
 VERDICTS = ("approved", "rejected")
 LOG_KINDS = ("generator", "evaluator", "blocked")
+EFFECT_TYPES = ("email", "commit", "interrupt", "message", "publish")
+ANSWER_ACTIONS = ("accept", "decline", "cancel")
 MAX_ITERATIONS = 3
 STAGES = ("specification", "planning", "execution")
 
@@ -118,6 +120,92 @@ def _render_item(prefix: str, text: str, indent: str = "  ") -> list[str]:
     return [f"{prefix}{first}".rstrip()] + [f"{indent}{line}" if line else "" for line in rest]
 
 
+# --- Engine control fields (SPEC.md, PLAN.md and cards; never shown to agents) ---------
+
+
+@dataclass
+class OwedEffect:
+    """An external effect a transition made owed, kept in the file until its delivery is confirmed.
+
+    `id` is the effect's unique marker: settling is a compare-and-set on it (`PlanVault.settle_effect`), so a late
+    result can never settle a newer effect of the same type. For a `message` it is also the Omnigent `stable_id`
+    (32 lowercase hex). `gen` is the file's `gen` of the transition that made the effect owed. `data` is the payload
+    of its type, e.g. email `{kind}`, commit `{transition}`, interrupt `{session_id}`, message `{session_id, text}`.
+    """
+
+    type: str  # email | commit | interrupt | message | publish
+    id: str
+    gen: int
+    data: dict = field(default_factory=dict)
+
+
+@dataclass
+class HeldAnswer:
+    """A user answer recorded at once and delivered to the agent when a slot is free: as the elicitation answer while
+    Omnigent still has `elicitation_id`, else as a message with `question` (the question text) and the answer."""
+
+    session_id: str
+    elicitation_id: str
+    question: str
+    content: dict | None = None  # question text -> label/free text (a list when multiSelect); None for tool approvals
+    action: str = "accept"  # accept | decline | cancel
+    answered_at: str = ""
+
+
+def _effects(path: Path, raw) -> list[OwedEffect]:
+    if not isinstance(raw, list):
+        raise VaultError(f"{path}: `owed` must be a list of effects")
+    effects = []
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) - {"type", "id", "gen", "data"}:
+            raise VaultError(f"{path}: invalid owed effect {entry!r}")
+        effect = OwedEffect(entry.get("type"), entry.get("id"), entry.get("gen"), entry.get("data") or {})
+        _check(path, "owed effect type", effect.type, EFFECT_TYPES)
+        if not isinstance(effect.id, str) or not effect.id or not isinstance(effect.gen, int) or not isinstance(effect.data, dict):
+            raise VaultError(f"{path}: invalid owed effect {entry!r}; expected a non-empty id, an integer gen and a data mapping")
+        effects.append(effect)
+    ids = [effect.id for effect in effects]
+    if len(set(ids)) != len(ids):
+        raise VaultError(f"{path}: duplicate owed effect ids in {ids}")
+    return effects
+
+
+def _held(path: Path, raw) -> list[HeldAnswer]:
+    if not isinstance(raw, list):
+        raise VaultError(f"{path}: `held_answers` must be a list")
+    answers = []
+    for entry in raw:
+        try:
+            answer = HeldAnswer(**entry)
+        except TypeError:
+            raise VaultError(f"{path}: invalid held answer {entry!r}") from None
+        _check(path, "held answer action", answer.action, ANSWER_ACTIONS)
+        if not answer.session_id or not answer.elicitation_id or not isinstance(answer.question, str):
+            raise VaultError(f"{path}: invalid held answer {entry!r}; expected a session_id, an elicitation_id and the question text")
+        answers.append(answer)
+    return answers
+
+
+def _control(path: Path, meta: dict) -> dict:
+    """`gen`, `owed` and `held_answers` of a frontmatter (absent = 0 / none, as written before they existed)."""
+    gen = meta.get("gen", 0)
+    if not isinstance(gen, int) or isinstance(gen, bool) or gen < 0:
+        raise VaultError(f"{path}: invalid gen {gen!r}; expected a non-negative integer")
+    return {"gen": gen, "owed": _effects(path, meta.get("owed") or []), "held_answers": _held(path, meta.get("held_answers") or [])}
+
+
+def _control_meta(item) -> dict:
+    """The control fields to write, omitted while at their default."""
+    return ({"gen": item.gen} if item.gen else {}) | (
+        {"owed": [asdict(effect) for effect in item.owed]} if item.owed else {}
+    ) | ({"held_answers": [asdict(answer) for answer in item.held_answers]} if item.held_answers else {})
+
+
+def _check_gen(path: Path, before: int, after: int) -> None:
+    if after < before:
+        raise VaultError(f"{path}: gen only grows ({before} -> {after})")
+
+
 # --- SPEC.md / PLAN.md --------------------------------------------------------
 
 
@@ -145,9 +233,16 @@ class Document:
     pending_email: str | None = None  # the "submitted for review" email still owed
     briefed_session: str | None = None  # the session that got its first message (recorded once sent)
     reprompts: int = 0  # re-prompts sent since the engine's last other message
+    # Control fields of the engine authority (see OwedEffect, HeldAnswer); `blocked_reason` goes with `attention:
+    # blocked`, which only PLAN.md can have (a planner that never submitted a valid PLAN).
+    gen: int = 0
+    owed: list[OwedEffect] = field(default_factory=list)
+    held_answers: list[HeldAnswer] = field(default_factory=list)
+    blocked_reason: str | None = None
 
 
-DOCUMENT_OPTIONAL = ("queued_questions", "pending_message", "pending_effect", "pending_email", "briefed_session", "reprompts")
+DOCUMENT_OPTIONAL = ("queued_questions", "pending_message", "pending_effect", "pending_email", "briefed_session", "reprompts", "blocked_reason")
+CONTROL = ("gen", "owed", "held_answers")
 
 
 def _read_document(path: Path) -> Document:
@@ -157,12 +252,21 @@ def _read_document(path: Path) -> Document:
             status=meta["status"], session_id=meta["session_id"], updated_at=meta["updated_at"], body=body,
             title=meta.get("title"), attention=meta.get("attention", "none"), question=meta.get("question"),
             description=meta.get("description"), **{name: meta[name] for name in DOCUMENT_OPTIONAL if name in meta},
+            **_control(path, meta),
         )
     except KeyError as missing:
         raise VaultError(f"{path}: missing frontmatter field {missing}") from None
+    _validate_document(path, document)
+    return document
+
+
+def _validate_document(path: Path, document: Document) -> None:
     _check(path, "status", document.status, DOC_STATUSES)
     _check(path, "attention", document.attention, ATTENTIONS)
-    return document
+    if document.attention == "blocked" and path.name != "PLAN.md":
+        raise VaultError(f"{path}: only PLAN.md can be blocked")
+    if (document.attention == "blocked") != bool(document.blocked_reason):
+        raise VaultError(f"{path}: `attention: blocked` and `blocked_reason` go together")
 
 
 def _optional_meta(title: str | None, attention: str, question: dict | None, description: str | None = None) -> dict:
@@ -172,12 +276,12 @@ def _optional_meta(title: str | None, attention: str, question: dict | None, des
 
 
 def _write_document(path: Path, document: Document) -> None:
-    _check(path, "status", document.status, DOC_STATUSES)
-    _check(path, "attention", document.attention, ATTENTIONS)
+    _validate_document(path, document)
+    _control(path, _control_meta(document))
     meta = {"status": document.status, "session_id": document.session_id, "updated_at": document.updated_at}
     meta |= _optional_meta(document.title, document.attention, document.question, document.description)
     meta |= {name: getattr(document, name) for name in DOCUMENT_OPTIONAL if getattr(document, name)}
-    _atomic_write(path, _dump(meta, document.body))
+    _atomic_write(path, _dump(meta | _control_meta(document), document.body))
 
 
 # --- Cards --------------------------------------------------------------------
@@ -244,6 +348,10 @@ class Card:
     pending_email: str | None = None
     briefed_sessions: list[str] = field(default_factory=list)
     reprompts: int = 0
+    # Control fields of the engine authority (see OwedEffect, HeldAnswer).
+    gen: int = 0
+    owed: list[OwedEffect] = field(default_factory=list)
+    held_answers: list[HeldAnswer] = field(default_factory=list)
 
     @property
     def current_evaluator(self) -> str | None:
@@ -257,9 +365,11 @@ ENGINE_FIELDS = (
     "briefed_sessions", "reprompts",
 )  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
+HIDDEN_FROM_AGENTS = frozenset(ENGINE_FIELDS + DOCUMENT_OPTIONAL + CONTROL)  # engine control fields of every vault file
 
 
 def _validate_card(path: Path, card: Card) -> None:
+    _control(path, _control_meta(card))
     _check(path, "column", card.column, COLUMNS)
     _check(path, "attention", card.attention, ATTENTIONS)
     if not isinstance(card.iteration, int) or not 0 <= card.iteration <= MAX_ITERATIONS:
@@ -295,13 +405,13 @@ def _render_card(card: Card) -> str:
         lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
     meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | _optional_meta(None, "none", card.question)
     meta |= {name: getattr(card, name) for name in ENGINE_FIELDS if getattr(card, name) not in (None, [], False, 0)}
-    return _dump(meta, "\n".join(lines).rstrip("\n") + "\n")
+    return _dump(meta | _control_meta(card), "\n".join(lines).rstrip("\n") + "\n")
 
 
 def agent_view(path: Path) -> str:
-    """A card file as the agents see it: without the engine bookkeeping fields."""
+    """A vault file (card, SPEC.md or PLAN.md) as the agents see it: without the engine control fields."""
     meta, body = _load(path)
-    return _dump({name: value for name, value in meta.items() if name not in ENGINE_FIELDS}, body)
+    return _dump({name: value for name, value in meta.items() if name not in HIDDEN_FROM_AGENTS}, body)
 
 
 def _card_sections(path: Path, body: str) -> tuple[re.Match, dict[str, list[str]]]:
@@ -370,6 +480,7 @@ def _read_card(path: Path, text: str | None = None) -> Card:
         pending_email=meta.get("pending_email"),
         briefed_sessions=meta.get("briefed_sessions") or [],
         reprompts=int(meta.get("reprompts") or 0),
+        **_control(path, meta),
     )
     _validate_card(path, card)
     return card
@@ -521,7 +632,7 @@ class PlanVault:
             return self._update_document(self.plan_path, current, body, status, session_id, question, **extra)
 
     def _update_document(self, path: Path, current: Document, body, status, session_id, question, **extra) -> Document:
-        unknown = set(extra) - set(DOCUMENT_OPTIONAL)
+        unknown = set(extra) - set(DOCUMENT_OPTIONAL + CONTROL + ("attention",))
         if unknown:
             raise VaultError(f"{self.id}: unknown document field(s) {', '.join(sorted(unknown))}")
         document = replace(
@@ -533,7 +644,10 @@ class PlanVault:
             **extra,
         )
         if question is not KEEP:
-            document.question, document.attention = question, "none" if question is None else "question"
+            document.question = question
+            if document.attention != "blocked":  # a question never unblocks
+                document.attention = "none" if question is None else "question"
+        _check_gen(path, current.gen, document.gen)
         _write_document(path, document)
         self._sync()
         return document
@@ -545,6 +659,7 @@ class PlanVault:
             path = self.spec_path if kind == "SPEC" else self.plan_path
             document = _read_document(path)
             if getattr(document, field) != effect and if_value in (None, getattr(document, field)):
+                _check_gen(path, document.gen, effect if field == "gen" else document.gen)
                 setattr(document, field, effect)
                 _write_document(path, document)
                 self._sync()
@@ -602,6 +717,7 @@ class PlanVault:
             if (card.id, card.title) != (current.id, current.title):
                 raise VaultError(f"{self.id}/{card_id}: the card id and title cannot change")
             _validate_card(path, card)
+            _check_gen(path, current.gen, card.gen)
             card.updated_at = now()
             _atomic_write(path, _render_card(card))
             self._sync()
@@ -616,10 +732,28 @@ class PlanVault:
             path = self.card_path(card_id)
             card = _read_card(path)
             if getattr(card, field) != effect and (if_value is KEEP or getattr(card, field) == if_value):
+                _check_gen(path, card.gen, effect if field == "gen" else card.gen)
                 setattr(card, field, effect)
                 _atomic_write(path, _render_card(card))
                 self._sync()
             return card
+
+    def settle_effect(self, target: str, effect_id: str) -> bool:
+        """Compare-and-set: drop the owed effect `effect_id` from `target` (SPEC, PLAN or CARD-kk) if it is still owed
+        there. Engine bookkeeping, so allowed once the file is frozen too. Returns whether it was dropped."""
+        with _LOCK:
+            if target in ("SPEC", "PLAN"):
+                path = self.spec_path if target == "SPEC" else self.plan_path
+                item = _read_document(path)
+            else:
+                path = self.card_path(target)
+                item = _read_card(path)
+            if effect_id not in [effect.id for effect in item.owed]:
+                return False
+            item.owed = [effect for effect in item.owed if effect.id != effect_id]
+            _write_document(path, item) if target in ("SPEC", "PLAN") else _atomic_write(path, _render_card(item))
+            self._sync()
+            return True
 
     def check_task(self, card_id: str, task_id: str) -> Card:
         def mutate(card: Card) -> None:
