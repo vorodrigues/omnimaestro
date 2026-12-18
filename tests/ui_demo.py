@@ -42,6 +42,25 @@ def seed_static(root: Path) -> None:
                Document("under_development", "plan-4", ago(minutes=2), "", attention="blocked", blocked_reason="The planner never submitted a valid PLAN"))
     write_plan(alpha, 5, "plano", spec(ago(minutes=9), title="PLAN under review"), Document("under_review", "plan-5", ago(minutes=8), "# PLAN\n"))
     write_plan(alpha, 6, "spec", spec(ago(minutes=5), status="under_review", title="SPEC under review"))
+    # Collapsible rows (PLAN-2): each initial-expansion condition alone (cards in Backlog/Executing/Reviewing: PLAN-001;
+    # SPEC/PLAN under development or review: PLAN-002, 005, 006; attention only: PLAN-007), none of them (PLAN-009, and
+    # Project `delta`, collapsed), and a cell of 6 cards (PLAN-008 Backlog).
+    def approved(n: int) -> Document:
+        return Document("approved", f"plan-{n}", ago(hours=2), "# PLAN\n")
+
+    write_plan(alpha, 7, "atencao", spec(ago(hours=2), title="Attention only"), approved(7), [
+        Card("CARD-01", "Done, with a question", column="done", attention="question", question=QUESTION, updated_at=ago(minutes=20)),
+    ])
+    write_plan(alpha, 8, "seis", spec(ago(hours=2), title="Six cards in Backlog"), approved(8), [
+        Card(f"CARD-0{k}", f"Backlog card {k}", updated_at=ago(minutes=k)) for k in range(1, 7)
+    ])
+    write_plan(alpha, 9, "concluido", spec(ago(hours=2), title="Finished"), approved(9), [
+        Card("CARD-01", "Done", column="done", updated_at=ago(hours=1)),
+    ])
+    write_plan(new_project(root, "delta"), 1, "pronto", spec(ago(hours=3), title="Finished too"), approved(1), [
+        Card("CARD-01", "Done 1", column="done", updated_at=ago(hours=2)),
+        Card("CARD-02", "Done 2", column="done", updated_at=ago(hours=2)),
+    ])
     write_plan(new_project(root, "beta"), 1, "antigo", spec(ago(days=10), title="Old Plan"))
     new_project(root, "gamma")  # no Plans: hidden by the default Active filter
 

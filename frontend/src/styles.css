@@ -129,7 +129,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .badge.blocked { background: color-mix(in oklab, var(--destructive) 10%, transparent); color: var(--destructive); }
 .dark .badge.blocked { background: color-mix(in oklab, var(--destructive) 20%, transparent); }
 .badge.waiting { background: var(--sidebar-active); color: var(--sidebar-active-foreground); }
-.badge.alert { background: color-mix(in oklab, var(--warning) 14%, transparent); color: var(--warning); }
+.badge.alert, .badge.review { background: color-mix(in oklab, var(--warning) 14%, transparent); color: var(--warning); }
 
 /* Layout */
 .topbar { display: flex; align-items: center; gap: 24px; padding: 10px 24px; border-bottom: 1px solid var(--border); background: var(--sidebar); flex-wrap: wrap; }
@@ -150,22 +150,42 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .banner ul { margin: 4px 0 0; padding-left: 20px; }
 .loading { padding: 24px; color: var(--muted-foreground); }
 
-/* Board (card surfaces: index-*.js `card` slot: rounded-xl bg-card ring-1 ring-foreground/10 shadow-card). */
-.board-wrap { padding: 16px 24px 24px; overflow-x: auto; }
-.board {
-  display: grid; grid-template-columns: 200px repeat(6, minmax(170px, 1fr)); min-width: 1220px; overflow: hidden;
-  border-radius: var(--radius-xl); background: var(--card); box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent), var(--shadow-card);
+/* Board: one block per Project (card surfaces: index-*.js `card` slot: rounded-xl bg-card ring-1 ring-foreground/10 shadow-card),
+   every block on the same column template so the columns line up; the board scrolls inside `.board-wrap`, under the sticky
+   stage header and beside the sticky first column. */
+.board-wrap { flex: 1; min-height: 0; overflow: auto; margin: 16px 24px 0; padding-bottom: 24px; }
+.board { --board-columns: 200px repeat(6, minmax(170px, 1fr)); display: flex; flex-direction: column; gap: 12px; min-width: 1220px; }
+.board-head, .project-block {
+  display: grid; grid-template-columns: var(--board-columns); overflow: clip; border-radius: var(--radius-xl);
+  background: var(--card); box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent), var(--shadow-card);
 }
+.board-head { position: sticky; top: 0; z-index: 3; background: var(--card-solid); }
 .head { padding: 10px 12px; color: var(--muted-foreground); font-size: var(--text-sm); font-weight: 500; border-left: 1px solid var(--border); background: var(--card-solid); }
-.head.corner { border-left: none; }
-.project-row { grid-column: 1 / -1; display: flex; gap: 12px; align-items: baseline; padding: 10px 12px; border-top: 1px solid var(--border); background: var(--secondary); }
+.head.corner { position: sticky; left: 0; z-index: 1; border-left: none; }
+.row-head { position: sticky; left: 0; z-index: 2; display: flex; gap: 4px; align-items: flex-start; padding: 8px 12px 8px 4px; background: var(--card-solid); }
+.row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 2px; }
+.row-text .chips { margin-top: 4px; }
+.toggle { width: 24px; height: 24px; padding: 0; flex: none; }
+.project-head, .project-fill, .project-cell { background: var(--secondary); }
+.project-fill { grid-column: 2 / -1; }
 .project-name { font-weight: 600; }
-.plan-head { padding: 10px 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
+.plan-head { border-top: 1px solid var(--border); }
 .plan-id { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 500; }
 .plan-title { color: var(--muted-foreground); }
-.cell { padding: 8px; border-top: 1px solid var(--border); border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; min-height: 48px; }
-.empty-row { grid-column: 1 / -1; padding: 10px 12px; border-top: 1px solid var(--border); }
-.add-row { grid-column: 1 / -1; padding: 6px 8px; border-top: 1px solid var(--border); }
+.cell {
+  position: relative; box-sizing: border-box; padding: 8px; border-top: 1px solid var(--border); border-left: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 8px; min-height: 48px;
+}
+.cell.scrolls { overflow-y: auto; overscroll-behavior: contain; }
+.cell.summary { min-height: 0; justify-content: center; }
+.project-cell { border-top: none; }
+.count { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 500; }
+.count.zero { color: var(--foreground-tertiary); }
+.wide-row { grid-column: 1 / -1; padding: 6px 8px; border-top: 1px solid var(--border); }
+.wide-row > * { position: sticky; left: 8px; }
+.wide-row > span { display: inline-block; padding: 4px 4px; }
+.board-foot > * { position: sticky; left: 0; }
+.board-foot.muted { padding: 0 12px; }
 
 .card {
   display: block; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card-solid);
@@ -205,7 +225,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .hidden-project { display: flex; gap: 12px; align-items: center; padding: 2px 0; }
 
 /* App shell (index-*.css `.app-shell`: the dark default theme paints a purple gradient behind the shell). */
-.app { min-height: 100vh; }
+.app { height: 100vh; display: flex; flex-direction: column; }
 .dark .app {
   background: radial-gradient(#6428b41f, #0000 50%), radial-gradient(at 80% 20%, #501e8c14, #0000 45%), linear-gradient(145deg, #1a0e2d, #0e1418, #130e1b);
   background-attachment: fixed;

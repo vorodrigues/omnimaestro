@@ -1,5 +1,5 @@
-import { Fragment, useState } from "react";
-import { type Board as BoardData, type Column, type DocStatus, type Filters, type Item, type PlanView } from "./api";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type Board as BoardData, type Column, type DocStatus, type Filters, type Item, type PlanView, type ProjectRow } from "./api";
 import { PlanForm, ProjectForm } from "./Forms";
 
 export type Selection = { project: string; plan: number; card: string };
@@ -19,6 +19,17 @@ const STATUS: Record<DocStatus, [icon: string, label: string]> = {
   approved: ["✓", "Approved"],
 };
 
+// A cell shows at most this many cards; beyond that it scrolls on its own.
+const CELL_CARDS = 4;
+
+// Manual expand/collapse choices, per Project (`project:<name>`) and per Plan (`plan:<name>/<number>`).
+const EXPANSION_KEY = "omnimaestro.expanded";
+
+// Initial state of a Plan row without a saved choice (SPEC-2, Linhas colapsáveis).
+const startsExpanded = (plan: PlanView) =>
+  plan.items.some((i) => ["backlog", "executing", "reviewing"].includes(i.column)
+    || i.status === "under_development" || i.status === "under_review" || i.attention !== "none");
+
 type Props = {
   board: BoardData;
   allProjects: string[];
@@ -33,31 +44,22 @@ export default function Board({ board, allProjects, filters, selected, onSelect,
   const shown = new Set(board.projects.map((p) => p.name));
   const name = filters.project.trim().toLowerCase();
   const hidden = allProjects.filter((p) => !shown.has(p) && p.toLowerCase().includes(name)).sort();
+  const expansion = useExpansion();
 
   return (
     <div className="board-wrap">
       <div className="board" role="grid" aria-label="Kanban">
-        <div className="head corner" role="columnheader">Project / Plan</div>
-        {COLUMNS.map(([column, label]) => (
-          <div key={column} className="head" role="columnheader">{label}</div>
-        ))}
+        <div className="board-head" role="row">
+          <div className="head corner" role="columnheader">Project / Plan</div>
+          {COLUMNS.map(([column, label]) => (
+            <div key={column} className="head" role="columnheader">{label}</div>
+          ))}
+        </div>
         {board.projects.map((project) => (
-          <Fragment key={project.name}>
-            <div className="project-row" role="rowheader" data-project={project.name}>
-              <span className="project-name">{project.name}</span>
-              {!project.active && <span className="muted">no active cards</span>}
-            </div>
-            {project.plans.map((plan) => (
-              <PlanRow key={plan.number} plan={plan} selected={selected} onSelect={onSelect} />
-            ))}
-            {project.plans.length === 0 && <div className="empty-row muted">No Plans match the filters.</div>}
-            <div className="add-row">
-              <AddPlan project={project.name} onCreated={onChanged} />
-            </div>
-          </Fragment>
+          <ProjectBlock key={project.name} project={project} expansion={expansion} selected={selected} onSelect={onSelect} onChanged={onChanged} />
         ))}
-        {board.projects.length === 0 && <div className="empty-row muted">No Projects match the filters.</div>}
-        <div className="add-row last">
+        {board.projects.length === 0 && <div className="board-foot muted">No Projects match the filters.</div>}
+        <div className="board-foot">
           <AddProject onCreated={onChanged} />
         </div>
       </div>
@@ -76,30 +78,155 @@ export default function Board({ board, allProjects, filters, selected, onSelect,
   );
 }
 
-function PlanRow({ plan, selected, onSelect }: { plan: PlanView; selected: Selection | null; onSelect: Props["onSelect"] }) {
+type Expansion = ReturnType<typeof useExpansion>;
+
+// A row is expanded by its saved choice or, without one, by the initial state fixed when the row first shows up
+// (kept until a manual choice or a page load: state changes never expand or collapse a row).
+function useExpansion() {
+  const [saved, setSaved] = useState<Record<string, boolean>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(EXPANSION_KEY) ?? "{}");
+    } catch {
+      return {};
+    }
+  });
+  const initial = useRef(new Map<string, boolean>());
+  const isExpanded = (key: string, starts: () => boolean) => {
+    if (key in saved) return saved[key];
+    if (!initial.current.has(key)) initial.current.set(key, starts());
+    return initial.current.get(key)!;
+  };
+  const choose = (key: string, expanded: boolean) => {
+    const next = { ...saved, [key]: expanded };
+    localStorage.setItem(EXPANSION_KEY, JSON.stringify(next));
+    setSaved(next);
+  };
+  return { isExpanded, choose };
+}
+
+type BlockProps = { project: ProjectRow; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"]; onChanged: () => void };
+
+function ProjectBlock({ project, expansion, selected, onSelect, onChanged }: BlockProps) {
+  const key = `project:${project.name}`;
+  const expanded = expansion.isExpanded(key, () => project.plans.some(startsExpanded));
+  const items = project.plans.flatMap((plan) => plan.items);
+  return (
+    <section className="project-block" role="rowgroup" data-project={project.name} aria-label={project.name}>
+      <div className="row-head project-head" role="rowheader" data-expanded={expanded}>
+        <Toggle expanded={expanded} label={project.name} onClick={() => expansion.choose(key, !expanded)} />
+        <div className="row-text">
+          <span className="project-name">{project.name}</span>
+          {!project.active && <span className="muted">no active cards</span>}
+          {!expanded && <Highlights items={items} />}
+        </div>
+      </div>
+      {expanded ? <div className="project-fill" /> : <Counts items={items} className="project-cell" />}
+      {expanded && (
+        <>
+          {project.plans.map((plan) => (
+            <PlanRow key={plan.number} plan={plan} expansion={expansion} selected={selected} onSelect={onSelect} />
+          ))}
+          {project.plans.length === 0 && <div className="wide-row muted"><span>No Plans match the filters.</span></div>}
+          <div className="wide-row">
+            <AddPlan project={project.name} onCreated={onChanged} />
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function PlanRow({ plan, expansion, selected, onSelect }: { plan: PlanView; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"] }) {
+  const key = `plan:${plan.project}/${plan.number}`;
+  const expanded = expansion.isExpanded(key, () => startsExpanded(plan));
   return (
     <>
-      <div className="plan-head" role="rowheader" data-project={plan.project} data-plan={plan.number}>
-        <span className="plan-id">{plan.id}</span>
-        <span className="plan-title">{plan.title}</span>
-        {plan.pull_request && (
-          <a href={plan.pull_request} target="_blank" rel="noreferrer">Pull request</a>
-        )}
+      <div className="row-head plan-head" role="rowheader" data-project={plan.project} data-plan={plan.number} data-expanded={expanded}>
+        <Toggle expanded={expanded} label={plan.id} onClick={() => expansion.choose(key, !expanded)} />
+        <div className="row-text">
+          <span className="plan-id">{plan.id}</span>
+          <span className="plan-title">{plan.title}</span>
+          {plan.pull_request && (
+            <a href={plan.pull_request} target="_blank" rel="noreferrer">Pull request</a>
+          )}
+          {!expanded && <Highlights items={plan.items} />}
+        </div>
       </div>
-      {COLUMNS.map(([column]) => (
-        <div key={column} className="cell" role="gridcell" data-column={column}>
-          {plan.items
-            .filter((item) => item.column === column)
-            .map((item) => (
+      {expanded ? COLUMNS.map(([column]) => {
+        const cards = plan.items.filter((item) => item.column === column);
+        return (
+          <Cell key={column} column={column} count={cards.length}>
+            {cards.map((item) => (
               <CardTile
                 key={item.id} item={item}
                 selected={selected?.project === plan.project && selected.plan === plan.number && selected.card === item.id}
                 onClick={() => onSelect({ project: plan.project, plan: plan.number, card: item.id }, item.link)}
               />
             ))}
-        </div>
-      ))}
+          </Cell>
+        );
+      }) : <Counts items={plan.items} />}
     </>
+  );
+}
+
+// A cell holding more than CELL_CARDS cards is capped at the height of its first CELL_CARDS cards (they vary in height)
+// and scrolls on its own; refit on every render and when the column width (so the card wrapping) changes.
+function Cell({ column, count, children }: { column: Column; count: number; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const cell = ref.current!;
+    if (count <= CELL_CARDS) {
+      cell.style.maxHeight = "";
+      return;
+    }
+    const fit = () => {
+      const last = cell.children[CELL_CARDS - 1] as HTMLElement;
+      cell.style.maxHeight = `${cell.clientTop + last.offsetTop + last.offsetHeight + parseFloat(getComputedStyle(cell).paddingBottom)}px`;
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(cell);
+    return () => observer.disconnect();
+  });
+  return (
+    <div ref={ref} className={count > CELL_CARDS ? "cell scrolls" : "cell"} role="gridcell" data-column={column}>
+      {children}
+    </div>
+  );
+}
+
+// Collapsed row summary: the number of cards in each column (SPEC and PLAN cards count).
+function Counts({ items, className = "" }: { items: Item[]; className?: string }) {
+  return COLUMNS.map(([column]) => {
+    const count = items.filter((item) => item.column === column).length;
+    return (
+      <div key={column} className={`cell summary ${className}`} role="gridcell" data-column={column} data-count={count}>
+        <span className={count ? "count" : "count zero"}>{count}</span>
+      </div>
+    );
+  });
+}
+
+// Collapsed row summary: one badge per kind of highlight present.
+function Highlights({ items }: { items: Item[] }) {
+  const question = items.some((i) => i.attention === "question");
+  const blocked = items.some((i) => i.attention === "blocked");
+  const review = items.some((i) => i.status === "under_review");
+  return (
+    <div className="chips">
+      {question && <span className="badge question">Question</span>}
+      {blocked && <span className="badge blocked">Blocked</span>}
+      {review && <span className="badge review" title="A SPEC or PLAN waits for approval">Approval pending</span>}
+    </div>
+  );
+}
+
+function Toggle({ expanded, label, onClick }: { expanded: boolean; label: string; onClick: () => void }) {
+  return (
+    <button type="button" className="btn ghost toggle" aria-expanded={expanded} aria-label={`${expanded ? "Collapse" : "Expand"} ${label}`} onClick={onClick}>
+      {expanded ? "▾" : "▸"}
+    </button>
   );
 }
 
