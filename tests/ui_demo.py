@@ -4,7 +4,9 @@
     uv run python tests/ui_demo.py live DIR PORT     # the engine on the fake Omnigent; `with-remote` and `gamma`
 
 DIR must not exist. The index and worktrees go to DIR/xdg-state, git ignores the user's config. In `live`, play an
-agent through MCP: `curl -X POST :PORT/mcp -H 'X-Omnimaestro-Session: <session_id from /api/board>' -d <tools/call>`; end its turn with `POST :PORT/demo/reply {session, text}`, ask a question with `POST :PORT/demo/ask {session}`.
+agent through MCP: `curl -X POST :PORT/mcp -H 'X-Omnimaestro-Session: <session_id from /api/board>' -d <tools/call>`; end its turn with `POST :PORT/demo/reply {session, text}`, ask a question with `POST :PORT/demo/ask {session, count?}` (1 item
+by default, `count: 3` for three). `POST :PORT/demo/iterations` plays a new `with-remote` Plan to its Backlog and has its CARD-01
+rejected 3 times (blocked; Retry it from the modal), while its CARD-03 runs its first attempt.
 """
 
 import asyncio
@@ -85,24 +87,44 @@ async def serve(app, port: int) -> None:
 
 
 def fake_controls(app, fake) -> None:
-    """`POST /demo/reply {session, text}` ends the session's turn with that assistant message; `POST /demo/ask {session}`
-    gives it a pending AskUserQuestion (the fake's hooks, for playing agents from the browser checks)."""
+    """`POST /demo/reply {session, text}` ends the session's turn with that assistant message; `POST /demo/ask {session, count?}`
+    gives it a pending AskUserQuestion of `count` items (the fake's hooks, for playing agents from the browser checks);
+    `POST /demo/iterations` plays a card to blocked after 3 rejections."""
     from fastapi import Body
+    from test_core_cards import assigned, evaluate, generate, to_backlog
+    from test_core import until
 
-    question = {"mode": "form", "message": "Claude has a question", "tool_name": "AskUserQuestion", "ask_user_question": {"questions": [
+    asked = [
         {"question": "Which catalog should the tables use?", "header": "Catalog", "multiSelect": False,
-         "options": [{"label": "main", "description": "The shared catalog"}, {"label": "dev", "description": "A sandbox"}]}]}}
+         "options": [{"label": "main", "description": "The shared catalog"}, {"label": "dev", "description": "A sandbox"}]},
+        {"question": "Which checks should run after each load?", "header": "Checks", "multiSelect": True,
+         "options": [{"label": "Row count", "description": "Compare with the source"}, {"label": "Schema", "description": "Detect drift"}]},
+        {"question": "How often should the job run?", "multiSelect": False,
+         "options": [{"label": "Hourly", "description": ""}, {"label": "Daily", "description": "At 02:00"}]},
+    ]
 
     def reply(body: dict = Body(...)) -> dict:
         fake.reply(body["session"], body["text"])
         return {}
 
     def ask(body: dict = Body(...)) -> dict:
+        question = {"mode": "form", "message": "Claude has a question", "tool_name": "AskUserQuestion",
+                    "ask_user_question": {"questions": asked[:body.get("count", 1)]}}
         elicitation = {"elicitation_id": f"elicit_demo_{len(fake.requests)}", "params": question}
         fake.sessions[body["session"]]["pending_elicitations"].append(elicitation)
         return elicitation
 
-    for path, handler in (("/demo/reply", reply), ("/demo/ask", ask)):
+    async def iterations() -> dict:
+        vault = await to_backlog(app, fake, title="Iterations")
+        await assigned(app, vault, "CARD-01")
+        for n in (1, 2, 3):
+            await generate(app, fake, vault, "CARD-01", f"Try {n}.")
+            await assigned(app, vault, "CARD-01", "evaluator", n)
+            await evaluate(app, fake, vault, "CARD-01", "rejected")
+        await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+        return {"plan": vault.number, "blocked": "CARD-01", "first_attempt": "CARD-03"}
+
+    for path, handler in (("/demo/reply", reply), ("/demo/ask", ask), ("/demo/iterations", iterations)):
         app.add_api_route(path, handler, methods=["POST"])
         app.router.routes.insert(0, app.router.routes.pop())  # ahead of the UI mount at `/`
 

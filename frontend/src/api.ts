@@ -3,6 +3,10 @@
 export type Column = "specification" | "planning" | "backlog" | "executing" | "reviewing" | "done";
 export type DocStatus = "under_development" | "under_review" | "approved";
 
+// The attempt shown to the user, 1 to MAX_ITERATIONS: the recorded `iteration` counts the cycles already run (0-based).
+export const MAX_ITERATIONS = 3;
+export const attempt = (iteration = 0) => Math.min(iteration + 1, MAX_ITERATIONS);
+
 export type Item = {
   id: string; // SPEC | PLAN | CARD-kk
   kind: "spec" | "plan" | "card";

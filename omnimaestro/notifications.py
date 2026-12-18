@@ -84,9 +84,14 @@ def _target(project: str, plan: int, card: str) -> str:
     return f"{project} PLAN-{plan:03d} {card}"
 
 
+def _attempt(iteration: int) -> int:
+    """The attempt shown to the user, 1 to MAX_ITERATIONS: `iteration` counts the cycles already run (0-based)."""
+    return min(iteration + 1, MAX_ITERATIONS)
+
+
 def _card_lines(card: Card) -> list[str]:
     status = card.column if card.attention == "none" else f"{card.column} ({card.attention})"
-    lines = [f"Status: {status}", f"Iteration: {card.iteration} of {MAX_ITERATIONS}", "", "Tasks"]
+    lines = [f"Status: {status}", f"Iteration: {_attempt(card.iteration)} of {MAX_ITERATIONS}", "", "Tasks"]
     for task in card.tasks:
         lines += _item(f"- [{'x' if task.done else ' '}] {task.id}: ", task.text)
     lines += ["", "Success Criteria"]
@@ -158,7 +163,7 @@ def render_card_blocked(base_url: str, project: str, plan: int, card: Card, reas
     ]
     for entry in card.log:
         label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
-        lines += _item(f"- [{entry.iteration}] {label}: ", entry.text)
+        lines += _item(f"- [{_attempt(entry.iteration)}] {label}: ", entry.text)
     return Notification(f"{SUBJECT_PREFIX} {target} blocked: {card.title}", "\n".join(lines) + "\n", link)
 
 

@@ -1,5 +1,5 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
-import { type Board as BoardData, type Column, type DocStatus, type Filters, type Item, type PlanView, type ProjectRow } from "./api";
+import { attempt, type Board as BoardData, type Column, type DocStatus, type Filters, type Item, type PlanView, type ProjectRow } from "./api";
 import { PlanForm, ProjectForm } from "./Forms";
 
 export type Selection = { project: string; plan: number; card: string };
@@ -256,7 +256,7 @@ function CardTile({ item, selected, onClick }: { item: Item; selected: boolean; 
           <span className="badge blocked" title={item.blocked_reason ?? undefined}>Blocked</span>
         )}
         {item.awaiting_slot && <span className="badge waiting">Waiting for a slot</span>}
-        {!!item.iteration && <span className="badge">Iteration {item.iteration}</span>}
+        {item.kind === "card" && ["executing", "reviewing", "done"].includes(item.column) && <span className="badge">Iteration {attempt(item.iteration)}</span>}
         {item.alerts.length > 0 && (
           <span className="badge alert" title={item.alerts.join("\n")}>Alert</span>
         )}
@@ -268,14 +268,14 @@ function CardTile({ item, selected, onClick }: { item: Item; selected: boolean; 
 
 function AddPlan({ project, onCreated }: { project: string; onCreated: () => void }) {
   const [open, setOpen] = useState(false);
-  if (!open) {
-    return (
+  return (
+    <>
       <button type="button" className="btn ghost" onClick={() => setOpen(true)} aria-label={`New Plan in ${project}`}>
         + Plan
       </button>
-    );
-  }
-  return <PlanForm project={project} onClose={() => setOpen(false)} onCreated={onCreated} />;
+      {open && <PlanForm project={project} onClose={() => setOpen(false)} onCreated={onCreated} />}
+    </>
+  );
 }
 
 function AddProject({ onCreated }: { onCreated: () => void }) {

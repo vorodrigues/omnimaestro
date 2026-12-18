@@ -1,6 +1,6 @@
 import { type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
-  type Detail, type Question, answer, approve, fetchCard, regenerate, rejectPlan, retry,
+  type AskedQuestion, MAX_ITERATIONS, type Detail, type Question, answer, attempt, approve, fetchCard, regenerate, rejectPlan, retry,
 } from "./api";
 import type { Selection } from "./Board";
 import ChatTab from "./ChatTab";
@@ -355,7 +355,7 @@ function CardDetails({ s, detail, onUpdate }: { s: Selection; detail: Detail; on
       ))}
       <QuestionArea s={s} detail={detail} onUpdate={onUpdate} />
       <dl className="meta">
-        <dt>Iteration</dt><dd>{detail.iteration ?? 0} of 3</dd>
+        <dt>Iteration</dt><dd>{attempt(detail.iteration)} of {MAX_ITERATIONS}</dd>
         <dt>Depends on</dt><dd>{detail.depends_on?.length ? detail.depends_on.join(", ") : "none"}</dd>
         {detail.branch && <><dt>Branch</dt><dd><code>{detail.branch}</code></dd></>}
       </dl>
@@ -393,7 +393,7 @@ function CardDetails({ s, detail, onUpdate }: { s: Selection; detail: Detail; on
           <ol className="log">
             {detail.log.map((e, n) => (
               <li key={n} data-kind={e.kind}>
-                <span className="badge">Iteration {e.iteration}</span>
+                <span className="badge">Iteration {attempt(e.iteration)}</span>
                 <span className="log-kind">{e.kind}</span>
                 {e.verdict && <span className={`badge result ${e.verdict === "approved" ? "passed" : "failed"}`}>{e.verdict}</span>}
                 <div className="log-text">{e.text}</div>
@@ -438,30 +438,31 @@ function QuestionArea({ s, detail, onUpdate }: { s: Selection; detail: Detail; o
   );
 }
 
+// AskUserQuestion (SPEC-2 "Perguntas dos agentes"): several questions get one tab each plus a final "Submit" tab, the only
+// place to send from; ←/→ switch tabs, except in a text field. A single question shows directly, with its own send button.
 function QuestionAlert({ s, question, queued, onUpdate }: { s: Selection; question: Question; queued: number; onUpdate: (d: Detail) => void }) {
   const asked = question.params.ask_user_question?.questions ?? [];
+  const tabbed = asked.length > 1;
+  const [tab, setTab] = useState(0); // asked.length is the Submit tab
   const [chosen, setChosen] = useState<Record<string, string[]>>({});
   const [other, setOther] = useState<Record<string, string>>({});
-  const [problem, setProblem] = useState<string | null>(null);
   const { busy, error, run } = useAction();
 
   const send = (action: "accept" | "decline", content: Record<string, string | string[]> | null) =>
     run(async () => onUpdate(await answer(s, question.elicitation_id, action, content)));
 
+  // "Other" is an alternative to the options: it replaces the choice of a single-choice question and adds to a multiple one.
+  const values = (q: AskedQuestion) => {
+    const free = (other[q.question] ?? "").trim();
+    const labels = chosen[q.question] ?? [];
+    return q.multiSelect ? [...labels, ...(free ? [free] : [])] : free ? [free] : labels.slice(0, 1);
+  };
+  const complete = asked.every((q) => values(q).length > 0);
+  const label = (q: AskedQuestion, n: number) => q.header || String(n + 1);
+
   const submit = () => {
-    const content: Record<string, string | string[]> = {};
-    for (const q of asked) {
-      const free = (other[q.question] ?? "").trim();
-      const labels = chosen[q.question] ?? [];
-      const values = q.multiSelect ? [...labels, ...(free ? [free] : [])] : free ? [free] : labels.slice(0, 1);
-      if (!values.length) {
-        setProblem(`Answer every question: ${q.header ?? q.question}`);
-        return;
-      }
-      content[q.question] = q.multiSelect ? values : values[0];
-    }
-    setProblem(null);
-    send("accept", content);
+    if (!complete || (tabbed && tab !== asked.length)) return;
+    send("accept", Object.fromEntries(asked.map((q) => [q.question, q.multiSelect ? values(q) : values(q)[0]])));
   };
 
   const pick = (q: string, label: string, multi: boolean) => {
@@ -471,6 +472,51 @@ function QuestionAlert({ s, question, queued, onUpdate }: { s: Selection; questi
     });
     if (!multi) setOther((o) => ({ ...o, [q]: "" }));
   };
+
+  // On the window: a tab switch unmounts the focused option, so the focus may land outside the form.
+  useEffect(() => {
+    if (!tabbed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const target = e.target as HTMLElement;
+      if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && !["radio", "checkbox"].includes(target.type))) return;
+      e.preventDefault(); // radios would otherwise change the choice
+      setTab((t) => Math.min(asked.length, Math.max(0, t + (e.key === "ArrowRight" ? 1 : -1))));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tabbed, asked.length]);
+
+  const renderQuestion = (q: AskedQuestion, n: number) => (
+    <fieldset key={q.question} className="asked">
+      <legend>
+        {q.header && !tabbed && <span className="badge">{q.header}</span>} {q.question}
+      </legend>
+      {q.options?.map((o) => (
+        <label key={o.label} className="option" data-selected={(chosen[q.question] ?? []).includes(o.label) || undefined}>
+          <input
+            type={q.multiSelect ? "checkbox" : "radio"} name={`q${n}`} checked={(chosen[q.question] ?? []).includes(o.label)}
+            onChange={() => pick(q.question, o.label, !!q.multiSelect)}
+          />
+          <span>
+            <span className="option-label">{o.label}</span>
+            {o.description && <span className="muted"> {o.description}</span>}
+          </span>
+        </label>
+      ))}
+      <input
+        className="input" type="text" name={`q${n}-other`} autoComplete="off" aria-label={`Other answer: ${q.question}`} placeholder={q.options?.length ? "Other (free text)" : "Your answer"}
+        value={other[q.question] ?? ""}
+        onChange={(e) => {
+          const value = e.target.value;
+          setOther((o) => ({ ...o, [q.question]: value }));
+          if (!q.multiSelect && value) setChosen((c) => ({ ...c, [q.question]: [] }));
+        }}
+      />
+    </fieldset>
+  );
+
+  const sendButton = <button type="submit" className="btn primary" disabled={busy || !complete}>Send answer</button>;
 
   return (
     <div className="alert question" role="alert" data-alert="question">
@@ -484,38 +530,46 @@ function QuestionAlert({ s, question, queued, onUpdate }: { s: Selection; questi
             submit();
           }}
         >
-          {asked.map((q, n) => (
-            <fieldset key={q.question} className="asked">
-              <legend>
-                {q.header && <span className="badge">{q.header}</span>} {q.question}
-              </legend>
-              {q.options?.map((o) => (
-                <label key={o.label} className="option" data-selected={(chosen[q.question] ?? []).includes(o.label) || undefined}>
-                  <input
-                    type={q.multiSelect ? "checkbox" : "radio"} name={`q${n}`} checked={(chosen[q.question] ?? []).includes(o.label)}
-                    onChange={() => pick(q.question, o.label, !!q.multiSelect)}
-                  />
-                  <span>
-                    <span className="option-label">{o.label}</span>
-                    {o.description && <span className="muted"> {o.description}</span>}
-                  </span>
-                </label>
-              ))}
-              <input
-                className="input" name={`q${n}-other`} autoComplete="off" aria-label={`Other answer: ${q.question}`} placeholder={q.options?.length ? "Other (free text)" : "Your answer"}
-                value={other[q.question] ?? ""}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  setOther((o) => ({ ...o, [q.question]: value }));
-                  if (!q.multiSelect && value) setChosen((c) => ({ ...c, [q.question]: [] }));
-                }}
-              />
-            </fieldset>
-          ))}
-          {(problem || error) && <p className="form-error" role="alert">{problem ?? error}</p>}
-          <div className="actions">
-            <button type="submit" className="btn primary" disabled={busy}>Send answer</button>
-          </div>
+          {tabbed ? (
+            <>
+              <div className="tabs-list question-tabs" role="tablist" aria-label="Questions">
+                {[...asked.map((q, n) => [label(q, n), values(q).length > 0] as const), ["Submit", false] as const].map(([text, done], n) => (
+                  <button
+                    key={n} type="button" role="tab" id={`question-tab-${n}`} aria-selected={tab === n} aria-controls="question-panel"
+                    className="tabs-trigger" data-active={tab === n || undefined} data-answered={done || undefined} onClick={() => setTab(n)}
+                  >
+                    {done && <span className="answered" aria-label="answered">✓ </span>}{text}
+                  </button>
+                ))}
+              </div>
+              <div id="question-panel" role="tabpanel" aria-labelledby={`question-tab-${tab}`}>
+                {tab < asked.length ? renderQuestion(asked[tab], tab) : (
+                  <>
+                    <ol className="answer-summary">
+                      {asked.map((q, n) => {
+                        const given = values(q);
+                        return (
+                          <li key={q.question} data-unanswered={!given.length || undefined}>
+                            <button type="button" className="link" onClick={() => setTab(n)}>{label(q, n)}</button> {q.question}
+                            <div className="answer-value">{given.length ? given.join(", ") : "No answer yet"}</div>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                    {!complete && <p className="muted">Answer every question to send.</p>}
+                    {error && <p className="form-error" role="alert">{error}</p>}
+                    <div className="actions">{sendButton}</div>
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              {renderQuestion(asked[0], 0)}
+              {error && <p className="form-error" role="alert">{error}</p>}
+              <div className="actions">{sendButton}</div>
+            </>
+          )}
         </form>
       ) : (
         <>

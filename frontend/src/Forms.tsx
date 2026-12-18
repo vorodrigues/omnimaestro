@@ -1,4 +1,5 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { createPlan, createProject } from "./api";
 
 type FormProps = { onClose: () => void; onCreated: () => void };
@@ -25,10 +26,17 @@ function useSubmit({ onClose, onCreated }: FormProps) {
   return { busy, error, submit };
 }
 
+// The `+ Plan` modal (SPEC-2 "Criação de Plan"), in the card detail modal's dialog pattern; Cancel or `Esc` creates nothing.
 export function PlanForm({ project, ...props }: FormProps & { project: string }) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const { busy, error, submit } = useSubmit(props);
+  const close = busy ? () => {} : props.onClose; // a create in flight finishes first
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [close]);
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     submit(
@@ -36,23 +44,30 @@ export function PlanForm({ project, ...props }: FormProps & { project: string })
       () => createPlan(project, title.trim(), description.trim()),
     );
   };
-  return (
-    <form className="create-form" onSubmit={onSubmit} aria-label={`New Plan in ${project}`}>
-      <h3>New Plan in {project}</h3>
-      <label className="field">
-        <span>Title</span>
-        <input className="input" name="title" autoComplete="off" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
-      </label>
-      <label className="field">
-        <span>Initial description</span>
-        <textarea className="input" name="description" autoComplete="off" rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
-      </label>
-      {error && <p className="form-error" role="alert">{error}</p>}
-      <div className="actions">
-        <button type="submit" className="btn primary" disabled={busy}>{busy ? "Creating..." : "Create Plan"}</button>
-        <button type="button" className="btn" onClick={props.onClose} disabled={busy}>Cancel</button>
-      </div>
-    </form>
+  return createPortal(
+    <div className="dialog-overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
+      <form className="dialog plan-modal" role="dialog" aria-modal="true" aria-labelledby="plan-modal-title" onSubmit={onSubmit} noValidate>
+        <div className="dialog-header">
+          <h2 className="dialog-title" id="plan-modal-title">New Plan</h2>
+          <div className="dialog-description">in {project}</div>
+          <button type="button" className="btn ghost icon dialog-close" onClick={close} aria-label="Close">✕</button>
+        </div>
+        <label className="field">
+          <span>Title</span>
+          <input className="input" name="title" autoComplete="off" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
+        </label>
+        <label className="field">
+          <span>Initial description</span>
+          <textarea className="input" name="description" autoComplete="off" rows={5} value={description} onChange={(e) => setDescription(e.target.value)} />
+        </label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <div className="dialog-footer">
+          <button type="button" className="btn" onClick={close} disabled={busy}>Cancel</button>
+          <button type="submit" className="btn primary" disabled={busy}>{busy ? "Creating..." : "Create Plan"}</button>
+        </div>
+      </form>
+    </div>,
+    document.body,
   );
 }
 

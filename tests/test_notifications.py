@@ -54,14 +54,14 @@ def done_card() -> Card:
         id="CARD-02",
         title="Ingestão bronze",
         column="done",
-        iteration=1,
+        iteration=0,
         updated_at="2026-12-16T10:00:00+00:00",
         tasks=[Task("T1", "Criar a tabela bronze", True), Task("T2", "Agendar o job\ncom retry", True)],
         criteria=[
             Criterion("C1", "A tabela existe", "passed", "SELECT count(*) = 42"),
             Criterion("C2", "O job está agendado", "passed", "job run 123\nstatus SUCCESS"),
         ],
-        log=[LogEntry(0, "generator", "first try"), LogEntry(0, "evaluator", "C2 failed", "rejected"), LogEntry(1, "generator", "fixed the schedule")],
+        log=[LogEntry(0, "generator", "first try")],
     )
 
 
@@ -69,7 +69,8 @@ def blocked_card() -> Card:
     card = done_card()
     card.column, card.attention, card.iteration = "reviewing", "blocked", 3
     card.criteria[1] = Criterion("C2", "O job está agendado", "failed", "no job found")
-    card.log.append(LogEntry(3, "blocked", "3 iterations without approval"))
+    card.log += [LogEntry(0, "evaluator", "C2 failed", "rejected"), LogEntry(1, "generator", "fixed the schedule"), LogEntry(1, "evaluator", "C2 failed", "rejected"),
+                 LogEntry(2, "generator", "retried"), LogEntry(2, "evaluator", "C2 still failed", "rejected"), LogEntry(3, "blocked", "3 iterations without approval")]
     return card
 
 
@@ -127,7 +128,8 @@ EVENTS = {
             "Status: reviewing (blocked)\nIteration: 3 of 3",
             "- [x] T1: Criar a tabela bronze",
             "- [ ] C2: O job está agendado\n  Result: failed\n  Evidence: no job found",
-            "Iteration Log\n- [0] Generator: first try\n- [0] Evaluator (rejected): C2 failed\n- [1] Generator: fixed the schedule\n- [3] Blocked: 3 iterations without approval",
+            "Iteration Log\n- [1] Generator: first try\n- [1] Evaluator (rejected): C2 failed\n- [2] Generator: fixed the schedule\n- [2] Evaluator (rejected): C2 failed\n"
+            "- [3] Generator: retried\n- [3] Evaluator (rejected): C2 still failed\n- [3] Blocked: 3 iterations without approval",
         ],
     ),
 }

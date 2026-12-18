@@ -261,6 +261,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .dialog-close { position: absolute; top: 20px; right: 24px; }
 .dialog-footer { display: flex; justify-content: flex-end; gap: 8px; }
 
+.plan-modal { max-width: 480px; }
+.plan-modal .field { display: flex; flex-direction: column; gap: 4px; }
+.plan-modal .field > span { font-size: var(--text-sm); font-weight: 500; color: var(--muted-foreground); }
+
 .card-modal { max-width: min(1040px, 100%); height: min(88vh, 920px); display: flex; flex-direction: column; }
 .card-modal .card-id { font-family: var(--font-mono); font-size: 0.85em; }
 
@@ -376,3 +380,12 @@ textarea.input.doc-editor { min-height: 360px; padding: 12px 14px; }
 
 .omnigent-tab { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; padding: 8px 0; }
 .omnigent-tab p { margin: 0; }
+
+/* AskUserQuestion tabs and the Submit summary (SPEC-2). */
+.question-tabs { margin-bottom: 8px; }
+.tabs-trigger .answered { color: var(--success); }
+.answer-summary { margin: 0 0 8px; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.answer-summary .answer-value { color: var(--muted-foreground); }
+.answer-summary li[data-unanswered] { color: var(--destructive); }
+.answer-summary li[data-unanswered] .answer-value { color: var(--destructive); font-weight: 500; }
+.btn.link, button.link { padding: 0; border: none; background: none; color: inherit; font: inherit; font-weight: 500; text-decoration: underline; cursor: pointer; }
