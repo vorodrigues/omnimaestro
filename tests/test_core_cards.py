@@ -13,6 +13,7 @@ import pytest
 
 from omnimaestro.agent_context import evaluator_message, generator_message, rebase_message, rejection_message, retry_message
 from omnimaestro.agents import EVALUATOR, GENERATOR
+from omnimaestro.api import detail as api_detail
 from omnimaestro.core import EngineError
 from omnimaestro.core.cards import parse_final_json
 from omnimaestro.gitops import GitError
@@ -386,6 +387,7 @@ def test_three_rejections_block_the_card_with_one_email_and_retry_resets_iterati
             await until(lambda: "session_interrupted" in kinds(app))
             assert engine.active_sessions() == 1  # only CARD-03: a blocked card frees its slot once its interrupt is confirmed
 
+            assert api_detail(app.state, PROJECT, 1, "CARD-01")["retry_to"] == "executing"  # blocked in Reviewing after a rejection
             with pytest.raises(EngineError, match="not blocked"):
                 await engine.retry(PROJECT, 1, "CARD-03")
             await engine.retry(PROJECT, 1, "CARD-01", "  Use the other approach.  ")
@@ -396,7 +398,7 @@ def test_three_rejections_block_the_card_with_one_email_and_retry_resets_iterati
             assert "## Instructions from the user\n\nUse the other approach." in messages(fake, generator)[-1]
             await finish(app, fake, vault, "CARD-01", n=4)
             assert vault.read_card("CARD-01").iteration == 0
-            assert kinds(app).count("card_retried") == 1
+            assert [e.data["to"] for e in app.state.published if e.kind == "card_retried"] == ["executing"]
             await until(lambda: len(card_emails(smtp_sink)) == 2)  # blocked + done
 
     asyncio.run(scenario())
@@ -787,19 +789,18 @@ def test_retrying_a_card_whose_evaluator_interrupt_failed_waits_for_a_slot(proje
         async with running(project.parent, fake, "--max-concurrent-agents", "1", reviewing_timeout=0.3, session_start_attempts=1000) as app:
             engine = app.state.engine
             vault = await to_backlog(app, fake)
-            generator = await assigned(app, vault, "CARD-01")
+            await assigned(app, vault, "CARD-01")
             await generate(app, fake, vault, "CARD-01")
             evaluator = await assigned(app, vault, "CARD-01", "evaluator")
             fake.script("POST", f"/v1/sessions/{evaluator}/events", 503, {"error": {"code": "unavailable", "message": "busy"}})
             await until(lambda: vault.read_card("CARD-01").attention == "blocked")
-            sent = len(messages(fake, generator))
-            await engine.retry(PROJECT, 1, "CARD-01")  # the evaluator may still run: the generator needs a slot of its own
+            await engine.retry(PROJECT, 1, "CARD-01")  # the evaluator may still run: the new review needs a slot of its own
             await asyncio.sleep(0.4)
             card = vault.read_card("CARD-01")
             assert card.awaiting_slot and [e.data["session_id"] for e in card.owed if e.type == "interrupt"] == [evaluator]
-            assert len(messages(fake, generator)) == sent and engine.active_sessions() == 1 and len(working(fake)) == 1
+            assert len(started(app, "CARD-01", "evaluator")) == 1 and engine.active_sessions() == 1 and len(working(fake)) == 1
             fake.overrides.clear()
-            await until(lambda: len(messages(fake, generator)) == sent + 1)  # once the evaluator's turn is stopped
+            await assigned(app, vault, "CARD-01", "evaluator", 2)  # once the evaluator's turn is stopped
             assert not [e for e in vault.read_card("CARD-01").owed if e.type == "interrupt"] and len(working(fake)) == 1
 
     asyncio.run(scenario())

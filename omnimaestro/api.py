@@ -23,6 +23,7 @@ from pydantic import BaseModel
 
 from omnimaestro.core import EngineError
 from omnimaestro.core.authority import REJECTING
+from omnimaestro.core.cards import retry_to
 from omnimaestro.events import Event
 from omnimaestro.gitops import GitError, clone_project, create_project
 from omnimaestro.omnigent import OmnigentError
@@ -123,6 +124,7 @@ def _item(state, project: str, number: int, label: str, item: Document | Card, c
             "session_ids": [s for s in [item.generator_session_id, *item.evaluator_session_ids] if s],
             "generator_session_id": item.generator_session_id, "evaluator_session_ids": item.evaluator_session_ids,
             "alerts": item.alerts,  # e.g. an orphaned session
+            **({"retry_to": retry_to(item)} if item.attention == "blocked" else {}),  # where Retry takes it
         }
         highlight, awaiting = item.attention != "none", item.awaiting_slot or bool(item.held_answers)
     return {

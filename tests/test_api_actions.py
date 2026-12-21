@@ -304,7 +304,7 @@ def test_retry_resets_the_iterations_and_returns_a_blocked_card_to_executing(pro
             await until(lambda: vault.read_card("CARD-01").attention == "blocked")
             blocked = await item(http, "CARD-01")
             assert (blocked["highlight"], blocked["blocked_reason"]) == (True, vault.read_card("CARD-01").log[-1].text)
-            assert "final JSON" in blocked["blocked_reason"]
+            assert "final JSON" in blocked["blocked_reason"] and blocked["retry_to"] == "executing"
 
             sent = len(messages(fake, generator))
             gate.clear()
@@ -317,7 +317,7 @@ def test_retry_resets_the_iterations_and_returns_a_blocked_card_to_executing(pro
             gate.set()
             await until(lambda: len(messages(fake, generator)) == sent + 1)
             assert "Answer with the JSON." in messages(fake, generator)[-1]
-            assert "card_retried" in kinds(app)
+            assert [e.data["to"] for e in app.state.published if e.kind == "card_retried"] == ["executing"]
             refused = await http.post(card("CARD-01") + "/retry", json={})
             assert refused.status_code == 409 and "not blocked" in refused.json()["detail"]
             assert (await http.post(card("SPEC") + "/retry")).status_code == 409

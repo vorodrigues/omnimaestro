@@ -78,6 +78,16 @@ def verdict_recorded(card: Card) -> bool:
     return card.column == "reviewing" and bool(card.log) and card.log[-1].kind == "evaluator"
 
 
+def retry_to(card: Card) -> str:
+    """Where Retry takes a blocked card: back to Reviewing when its current review ended without a verdict (timeout,
+    no final JSON, session start failure, a message never recorded), else to Executing (blocked in Executing, or after
+    the evaluator's verdict: rejected at the iteration cap, or a merge that failed)."""
+    if card.column != "reviewing":
+        return "executing"
+    last = next((entry for entry in reversed(card.log) if entry.kind != "blocked"), None)
+    return "executing" if last is not None and last.kind == "evaluator" else "reviewing"
+
+
 def interrupted(card: Card) -> set[str]:
     """The sessions whose interrupt is owed (not confirmed yet)."""
     return {effect.data.get("session_id") for effect in card.owed if effect.type == "interrupt"}

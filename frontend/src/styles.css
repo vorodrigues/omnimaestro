@@ -300,6 +300,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .alert .field, .details .field { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
 .alert .field > span, .details .field > span { font-size: var(--text-sm); font-weight: 500; color: var(--muted-foreground); }
 .alert .actions, .details .actions { display: flex; gap: 8px; margin-top: 4px; }
+.retry-to { align-self: center; }
 
 /* Details */
 .details { display: flex; flex-direction: column; gap: 16px; padding-bottom: 8px; }

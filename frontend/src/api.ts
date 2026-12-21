@@ -20,6 +20,7 @@ export type Item = {
   blocked_reason: string | null;
   alerts: string[];
   iteration?: number;
+  retry_to?: "executing" | "reviewing"; // blocked cards only (absent from an older engine)
   updated_at: string;
   active: boolean;
   session_id: string | null;

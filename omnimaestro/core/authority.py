@@ -36,7 +36,7 @@ Events (EventBus `kind`, data): plan_created (title); session_started (role); sp
 spec_approved; plan_approved (cards); regenerated; question_asked, question_answered, question_resolved
 (elicitation_id); answer_delivered (elicitation_id, as_message); planner_reprompted (attempt); plan_blocked (reason);
 session_gone; email_dropped (kind); plan_rejected (sessions); task_checked (task_id), criterion_set (criterion_id,
-result), card_submitted (summary, iteration); card_dispatched; card_retried (instructions, waiting); card_resumed;
+result), card_submitted (summary, iteration); card_dispatched; card_retried (instructions, waiting, to); card_resumed;
 card_reviewing (divergences); card_evaluated (verdict, divergences); card_rejected (iteration); card_merge_conflict
 (iteration, conflicts); card_done (commit); card_reprompted (role, attempt); card_blocked (reason); session_interrupted;
 session_orphaned (reason); plan_published (url); plan_publish_failed (error); message_resent (attempt); spec_alerted
@@ -63,7 +63,7 @@ from omnimaestro.agent_context import (
 from omnimaestro.agents import OmnigentSetup
 from omnimaestro.config import Config
 from omnimaestro.core import cards as rules
-from omnimaestro.core.cards import ACTIVE_COLUMNS, EVALUATOR, GENERATOR, PROBLEMS, current_session, interrupted, parse_final_json, verdict_recorded, working
+from omnimaestro.core.cards import ACTIVE_COLUMNS, EVALUATOR, GENERATOR, PROBLEMS, current_session, interrupted, parse_final_json, retry_to, verdict_recorded, working
 from omnimaestro.core.executors import Executors
 from omnimaestro.core.hints import HintListener
 from omnimaestro.core.model import (
@@ -656,7 +656,7 @@ class Engine:
                     self._emit(Merge(key, card.gen, view.vault))
             elif session is None:
                 effect = self._card_start_effect(view, card)
-                if self._due(effect.id):
+                if not interrupted(card) and self._due(effect.id):  # a previous session is stopped (or orphaned) first
                     self._emit(effect)
             else:
                 observed[session] = Observe(key, card.gen, session, self._watched_card_turn(card, session), texts=True)
@@ -897,16 +897,27 @@ class Engine:
         return None
 
     def _cmd_retry(self, reply, project: str, number: int, card: str, instructions: str | None):
-        """A blocked card: `iteration` 0, back to Executing with the retry message (and the optional instructions) owed to
-        its generator session. It waits for a free agent slot, unless its generator's own interrupt still holds one."""
+        """A blocked card, `iteration` 0, to where `retry_to` says. Executing: the retry message (and the optional
+        instructions) owed to its generator session; it waits for a free agent slot, unless its generator's own interrupt
+        still holds one. Reviewing (no verdict): a new review, clean, whose new evaluator gets the instructions in its
+        assignment; it waits for a free slot, and its session starts once the previous one's interrupt is settled."""
         if card in (SPEC, PLAN):
             raise EngineError(f"Retry applies to blocked cards, not {card}")
         view = self._plan(project, number)
         current = view.vault.read_card(card)
         if current.attention != "blocked":
             raise EngineError(f"{card} is not blocked; Retry applies only to a blocked card")
-        resumed = current.generator_session_id is not None and current.generator_session_id in interrupted(current)
+        to, instructions = retry_to(current), (instructions or "").strip() or None
+        resumed = to == "executing" and current.generator_session_id is not None and current.generator_session_id in interrupted(current)
         text = retry_message(current, instructions)
+
+        def review(c: Card) -> None:
+            c.iteration, c.reprompts, c.awaiting_slot, c.attention = 0, 0, True, "none"
+            c.review_start, c.last_message, c.held_answers = len(c.evaluator_session_ids), None, []  # the previous review is over
+            _set_questions(c, [])  # asked by the previous evaluator
+            c.retry_instructions = instructions
+            for criterion in c.criteria:
+                criterion.result = criterion.evidence = None
 
         def retry(c: Card) -> None:
             c.iteration, c.column, c.reprompts, c.awaiting_slot = 0, "executing", 0, not resumed
@@ -914,10 +925,10 @@ class Engine:
             c.review_start = len(c.evaluator_session_ids)  # a review in progress is over
             c.owed.append(self._message(c.gen + 1, c.generator_session_id, text, "retry"))
 
-        self._transition(view, card, retry)
+        self._transition(view, card, review if to == "reviewing" else retry)
         self._succeeded(f"start:{project}/{number}/{card}")
-        self._publish("card_retried", (project, number, card), current.generator_session_id,
-                      instructions=instructions.strip() if instructions and instructions.strip() else None, waiting=not resumed)
+        self._publish("card_retried", (project, number, card), current.generator_session_id if to == "executing" else None,
+                      instructions=instructions, waiting=not resumed, to=to)
         return None
 
     # --- MCP tools ----------------------------------------------------------------------
@@ -1328,7 +1339,8 @@ class Engine:
                 brief = generator_message(project, view.vault, c.id, effect.workspace, c)
             else:
                 c.evaluator_session_ids = [*c.evaluator_session_ids, session]
-                brief = evaluator_message(project, view.vault, c.id, effect.workspace)
+                brief = evaluator_message(project, view.vault, c.id, effect.workspace, c.retry_instructions)
+                c.retry_instructions = None
             c.last_message = None
             waiting = [
                 replace(e, data=e.data | {"session_id": session, "prepared": True, "after": None}) if e.type == "message" and not e.data.get("session_id") else e

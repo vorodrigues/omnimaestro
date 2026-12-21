@@ -37,6 +37,9 @@ def seed_static(root: Path) -> None:
         Card("CARD-03", "Blocked", column="reviewing", attention="blocked", iteration=3, updated_at=ago(minutes=1), generator_session_id="gen-3",
              evaluator_session_ids=["eval-1"], review_start=0, alerts=["The session gen-3 never stopped; it was orphaned."],
              log=[LogEntry(3, "evaluator", "C1 failed", "rejected"), LogEntry(3, "blocked", "3 iterations without approval")]),
+        Card("CARD-05", "Review timed out", column="reviewing", attention="blocked", updated_at=ago(minutes=1), generator_session_id="gen-5",
+             evaluator_session_ids=["eval-5"], review_start=0,
+             log=[LogEntry(0, "generator", "Built it."), LogEntry(0, "blocked", "Reviewing exceeded its timeout of 3600 seconds.")]),
     ])
     (vault.cards_dir / "CARD-04-broken.md").write_text("---\nid: CARD-04\ncolumn: sideways\n---\n# CARD-04: Broken\n")
     held = HeldAnswer("spec-session", "elicit_0", "Qual catálogo?", {"Qual catálogo?": "main"}, "accept", ago(minutes=1))

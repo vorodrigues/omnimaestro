@@ -109,10 +109,13 @@ def generator_message(project: Project, plan: PlanVault, card_id: str, workspace
     return _message("GENERATOR", identifiers, project, sections, start)
 
 
-def evaluator_message(project: Project, plan: PlanVault, card_id: str, workspace: Path) -> str:
+def evaluator_message(project: Project, plan: PlanVault, card_id: str, workspace: Path, instructions: str | None = None) -> str:
+    """`instructions`: the user's, from a Retry that reopened the review."""
     card = plan.read_card(card_id)
     identifiers, sections = _card_context(project, plan, card, workspace)
     sections.append(("Card", _file(plan.card_path(card_id).name, _card_definition(card))))
+    if instructions:
+        sections.append(("Instructions from the user", instructions))
     start = f"Evaluate {card.id}: record each criterion with card_set_criterion, then end with the final JSON verdict."
     return _message("EVALUATOR", identifiers, project, sections, start)
 

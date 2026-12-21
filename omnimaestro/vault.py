@@ -366,6 +366,8 @@ class Card:
     pending_email: str | None = None
     briefed_sessions: list[str] = field(default_factory=list)
     reprompts: int = 0
+    # The user's Retry instructions for the assignment of the next evaluator (a Retry back to Reviewing).
+    retry_instructions: str | None = None
     # Control fields of the engine authority (see OwedEffect, HeldAnswer).
     gen: int = 0
     owed: list[OwedEffect] = field(default_factory=list)
@@ -384,7 +386,7 @@ class Card:
 
 ENGINE_FIELDS = (
     "review_start", "pending_message", "pending_effect", "queued_questions", "awaiting_slot", "pending_interrupt", "pending_email",
-    "briefed_sessions", "reprompts", "last_message", "alerts",
+    "briefed_sessions", "reprompts", "retry_instructions", "last_message", "alerts",
 )  # card bookkeeping the agents never see
 CARD_FRONTMATTER = ("id", "column", "attention", "depends_on", "iteration", "branch", "generator_session_id", "evaluator_session_ids", "updated_at")
 HIDDEN_FROM_AGENTS = frozenset(ENGINE_FIELDS + DOCUMENT_OPTIONAL + CONTROL)  # engine control fields of every vault file
@@ -505,6 +507,7 @@ def _read_card(path: Path, text: str | None = None) -> Card:
         pending_email=meta.get("pending_email"),
         briefed_sessions=meta.get("briefed_sessions") or [],
         reprompts=int(meta.get("reprompts") or 0),
+        retry_instructions=meta.get("retry_instructions"),
         last_message=meta.get("last_message"),
         alerts=meta.get("alerts") or [],
         **_control(path, meta),

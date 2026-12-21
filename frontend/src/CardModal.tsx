@@ -326,6 +326,11 @@ function DocumentDetails({ s, detail, onUpdate, onRejected, setConfirm }: DocPro
 
 // --- Phase cards --------------------------------------------------------------------
 
+const RETRY_TO = {
+  reviewing: "Retry reabre a revisão com um novo evaluator",
+  executing: "Retry devolve o card ao generator (Executing)",
+};
+
 function CardDetails({ s, detail, onUpdate }: { s: Selection; detail: Detail; onUpdate: (d: Detail) => void }) {
   const [instructions, setInstructions] = useState("");
   const { busy, error, run } = useAction();
@@ -347,6 +352,7 @@ function CardDetails({ s, detail, onUpdate }: { s: Selection; detail: Detail; on
           {error && <p className="form-error" role="alert">{error}</p>}
           <div className="actions">
             <button type="button" className="btn primary" disabled={busy} onClick={onRetry}>Retry</button>
+            {detail.retry_to && <span className="muted retry-to" data-retry-to={detail.retry_to}>{RETRY_TO[detail.retry_to]}</span>}
           </div>
         </div>
       )}
