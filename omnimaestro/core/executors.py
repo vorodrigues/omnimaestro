@@ -107,6 +107,8 @@ class Executors:
         elicitations = [e for e in snapshot.get("pending_elicitations") or [] if isinstance(e, dict) and e.get("elicitation_id")]
         turn = await self.client.turn_end(effect.last) if effect.last is not None and not elicitations else None
         observation = Observation(gone=False, elicitations=elicitations, turn=turn)
+        if turn is None and effect.last is not None and not elicitations:
+            observation.unrecorded = await self.client.unrecorded(effect.last)
         if turn is not None and effect.texts:
             observation.texts, observation.chatted = await self._answer_to(effect.last)
         return observation

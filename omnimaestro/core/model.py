@@ -192,6 +192,7 @@ class Observation:
     turn: Any = None  # omnigent_client.TurnEnd | None
     texts: list[str] = field(default_factory=list)  # the agent's texts after `last`, oldest first
     chatted: bool = False  # a user message (a chat) follows `last`
+    unrecorded: Any = None  # omnigent_client.Unrecorded: Omnigent never recorded `last`
 
 
 @dataclass(eq=False)
@@ -278,6 +279,7 @@ class Chat(Effect):
     session_id: str
     text: str
     reply: asyncio.Future = field(repr=False)
+    key: Key | None = None  # the target chatted with
 
     @property
     def id(self) -> str:

@@ -25,6 +25,9 @@ Real-Omnigent semantics mirrored (refs relative to the installed `omnigent/` pac
   (`fake.reply(..., answer_late=True)`, then `fake.land_answer`; seen live in Phase 14);
 - an interrupt leaves the pending elicitations in the snapshot (Omnigent resolves them `unanswered` about 30 s later,
   which `fake.expire_elicitation` plays).
+`fake.lose(session_id, content)`, when set, picks the native inputs the harness fails on before the TUI records them: an
+`error` item takes their place and the session stays idle (the 2026-12-21 incident, `RuntimeError: inner executor
+error: tmux command timed out after 10.0s`, runtime/harnesses/_executor_adapter.py:492-504).
 `fake.drop_response(method, path)` applies the next such request and then closes the connection without an answer
 (an ambiguous failure for the client).
 """
@@ -144,6 +147,7 @@ class FakeOmnigent:
         self.late: dict[str, dict] = {}  # session -> final assistant message not appended yet (`reply(answer_late=True)`)
         self.reformat_mirrors = False  # native mirrors come back with other spacing and one block per paragraph
         self.interrupt_edge_delay = 0.0  # seconds the runner edge after an interrupt takes (requests wait for it)
+        self.lose = None  # (session_id, content) -> whether the harness fails on this native input (never recorded)
         # Requests are served one at a time, effects that follow an answer included: no request ever sees a state
         # between an answer and its effects (e.g. an interrupt acked but its runner edge not applied yet).
         self.serving = threading.Lock()
@@ -434,7 +438,13 @@ class FakeOmnigent:
             if stable_id is not None and entry["stable_id"] == stable_id:
                 return 200, {"queued": True, "pending_id": entry["pending_id"]}
         entry = {"pending_id": make_pending_id(session_id, stable_id), "content": content, "stable_id": stable_id, "at": self.now(), "interrupted": False}
-        if session_id in self.hold_inputs:
+        if self.lose is not None and self.lose(session_id, content):
+            session["items"] = [*session.get("items", []), {
+                "id": "item_" + uuid.uuid4().hex, "type": "error", "source": "harness", "code": "RuntimeError",
+                "message": "inner executor error: tmux command timed out after 10.0s",
+            }]
+            session["updated_at"] = int(time.time())
+        elif session_id in self.hold_inputs:
             self.inputs.setdefault(session_id, []).append(entry)
             self.buffers.setdefault(session_id, []).append({"pending_id": entry["pending_id"], "content": content})
         else:

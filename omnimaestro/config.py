@@ -34,5 +34,8 @@ class Config:
     tick_interval: float = 30.0
     # A turn whose newest item is not an assistant message counts as over only after this quiet time (see TURN_SETTLE).
     turn_settle: float = 3.0
+    # A sent message Omnigent shows no trace of (not queued, not among the items, the session quiescent) is resent after
+    # this long since its send (SPEC-1-2 "Mensagem não gravada").
+    message_grace: float = 60.0
     # An owed email that keeps failing is retried with the backoff above for this long, then dropped (logged).
     email_retry_window: float = 24 * 3600.0

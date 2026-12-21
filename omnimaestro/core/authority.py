@@ -39,7 +39,8 @@ session_gone; email_dropped (kind); plan_rejected (sessions); task_checked (task
 result), card_submitted (summary, iteration); card_dispatched; card_retried (instructions, waiting); card_resumed;
 card_reviewing (divergences); card_evaluated (verdict, divergences); card_rejected (iteration); card_merge_conflict
 (iteration, conflicts); card_done (commit); card_reprompted (role, attempt); card_blocked (reason); session_interrupted;
-session_orphaned (reason); plan_published (url); plan_publish_failed (error).
+session_orphaned (reason); plan_published (url); plan_publish_failed (error); message_resent (attempt); spec_alerted
+(reason).
 """
 
 from __future__ import annotations
@@ -85,6 +86,7 @@ from omnimaestro.vault import (
 log = logging.getLogger(__name__)
 
 MAX_REPROMPTS = 2  # planner turns ended without a valid plan_submit that are re-prompted before the PLAN is blocked
+MAX_RESENDS = 2  # resends of a message Omnigent never recorded before its card or PLAN is blocked (SPEC: an alert)
 REJECTING = "REJECTING"  # marker file of a Reject in progress, in the Plan folder
 MCP_TIMEOUT = 30.0  # seconds an MCP call waits for the authority (tools are idempotent: the agent calls again)
 ROLES = {SPEC: ("specifier", agents.SPECIFIER), PLAN: ("planner", agents.PLANNER)}
@@ -175,6 +177,11 @@ def _epoch(stamp: str | None) -> float | None:
         return None
 
 
+def _outgoing(last: dict) -> Outgoing:
+    """The Outgoing of a recorded `last_message` (which also carries its `kind` and resend `attempt`)."""
+    return Outgoing(last["session_id"], last["text"], last["stable_id"], last.get("after"))
+
+
 def _owe(effect_type: str, gen: int, **data) -> OwedEffect:
     effect_id = new_stable_id() if effect_type == "message" else f"{effect_type}-{secrets.token_hex(6)}"
     return OwedEffect(effect_type, effect_id, gen, data)
@@ -212,7 +219,8 @@ class Engine:
         self.backoff: dict[str, Backoff] = {}
         self.leases: dict[Key, str] = {}  # target -> why it holds an agent slot (start | answer | replacement)
         self.clocks: dict[Key, list] = {}  # card -> stage clock [column, seconds consumed, running since]
-        self.clock: Callable[[], float] = time.monotonic  # time of the stage clocks (tests set a fake one)
+        self.clock: Callable[[], float] = time.monotonic  # time of the stage clocks and `message_grace` (tests set a fake one)
+        self.sent: dict[str, float] = {}  # stable id of a delivered message -> when its send was confirmed (`self.clock`)
         self.rejecting: set[PlanKey] = set()
         self.on_step: Callable[[Message], None] | None = None  # observer of each applied message (tests)
         self._hinted: set[str] = set()
@@ -509,15 +517,16 @@ class Engine:
 
     @staticmethod
     def _watched_turn(label: str, document: Document) -> Outgoing | None:
-        """The engine message whose turn end matters: the planner's, while it owes a valid plan_submit."""
+        """The engine message whose turn end matters: the planner's, while it owes a valid plan_submit; the specifier's
+        only until it shows up recorded (a turn without spec_submit is normal)."""
         last = document.last_message
-        if label != PLAN or not last or last.get("session_id") != document.session_id:
+        if not last or last.get("session_id") != document.session_id:
             return None
         if document.status != "under_development" or document.attention != "none" or document.held_answers:
             return None
         if any(effect.type == "message" for effect in document.owed):
             return None
-        return Outgoing(**last)
+        return _outgoing(last)
 
     def _emit_owed(self, view: PlanView, label: str, target: Document | Card, live_session: str | None) -> None:
         """Emit the owed effects of a document or card that are due: the first owed message (messages to a session go
@@ -703,7 +712,7 @@ class Engine:
             return None
         if any(effect.type == "message" for effect in card.owed):
             return None
-        return Outgoing(**last)
+        return _outgoing(last)
 
     def _publishable(self, view: PlanView) -> bool:
         """Every card is Done and no commit of the Plan is owed (the PR holds the last vault commit)."""
@@ -764,9 +773,10 @@ class Engine:
         except VaultError:
             return None
 
-    def _message(self, gen: int, session_id: str | None, text: str, kind: str, *, fresh: bool = False) -> OwedEffect:
-        """A new owed message; to a just created session (`fresh`) it needs no `after` read first (the session has no item)."""
-        effect = _owe("message", gen, session_id=session_id, text=text, kind=kind, prepared=fresh, after=None)
+    def _message(self, gen: int, session_id: str | None, text: str, kind: str, *, fresh: bool = False, attempt: int = 0) -> OwedEffect:
+        """A new owed message; to a just created session (`fresh`) it needs no `after` read first (the session has no item).
+        `attempt`: the resend number of a message Omnigent never recorded."""
+        effect = _owe("message", gen, session_id=session_id, text=text, kind=kind, prepared=fresh, after=None, **({"attempt": attempt} if attempt else {}))
         self.executors.fresh.add(effect.id)
         return effect
 
@@ -856,7 +866,7 @@ class Engine:
             session = target.current_evaluator if target.column == "reviewing" else target.generator_session_id
         if session is None:
             raise EngineError(f"{card} has no agent session yet")
-        self._emit(Chat(session, text, reply))
+        self._emit(Chat(session, text, reply, (project, number, card)))
         return DEFERRED
 
     def _cmd_answer(self, reply, project: str, number: int, card: str, content: dict | None, action: str, elicitation_id: str | None):
@@ -1067,16 +1077,18 @@ class Engine:
 
         def delivered(d: Document | Card) -> None:
             d.owed = [e for e in d.owed if e.id != owed.id]
-            d.last_message = asdict(out)
+            d.last_message = asdict(out) | {name: owed.data[name] for name in ("kind", "attempt") if name in owed.data}
             if owed.data.get("kind") == "brief":
                 if isinstance(d, Card):
-                    d.briefed_sessions = [*d.briefed_sessions, out.session_id]
+                    if out.session_id not in d.briefed_sessions:  # a resent brief
+                        d.briefed_sessions = [*d.briefed_sessions, out.session_id]
                 else:
                     d.briefed_session = out.session_id
             if owed.data.get("kind") != "reprompt":
                 d.reprompts = 0
 
         self._bookkeeping(view, key[2], delivered)
+        self.sent[out.stable_id] = self.clock()
 
     def _message_failed(self, key: Key, effect_id: str, session: str, error: BaseException) -> None:
         if isinstance(error, OmnigentAPIError) and error.status == 404:
@@ -1128,10 +1140,18 @@ class Engine:
             return  # emitted for an older version of the target
         if observation.gone:
             self._session_gone(view, key[2], document)
-        elif not self._record_questions(view, key[2], document, document.session_id, observation.elicitations) and observation.turn is not None:
-            watched = self._watched_turn(key[2], document)
-            if watched is not None and effect.last is not None and watched.stable_id == effect.last.stable_id:
-                self._planner_turn_ended(view, document, observation.turn)
+            return
+        if self._record_questions(view, key[2], document, document.session_id, observation.elicitations):
+            return
+        watched = self._watched_turn(key[2], document)
+        if watched is None or effect.last is None or watched.stable_id != effect.last.stable_id:
+            return
+        if observation.unrecorded is not None:
+            self._unrecorded(view, key[2], document, watched, observation.unrecorded)
+        elif observation.turn is not None and key[2] == PLAN:
+            self._planner_turn_ended(view, document, observation.turn)
+        elif observation.turn is not None:  # the specifier got it: nothing more to watch
+            self._bookkeeping(view, SPEC, lambda d: setattr(d, "last_message", None))
 
     def _record_questions(self, view: PlanView, label: str, document: Document | Card, session: str, elicitations: list[dict]) -> bool:
         """New elicitations of `session` (the target's current one) become questions (each owes an email); recorded
@@ -1175,13 +1195,51 @@ class Engine:
         if turn.failed:
             reason += f" (the last one failed: {(turn.error or {}).get('code') or 'unknown error'})"
         reason += ". Regenerate with instructions to resume it."
+        self._block_plan(view, document, reason)
 
+    def _block_plan(self, view: PlanView, document: Document, reason: str) -> None:
         def block(d: Document) -> None:
             d.attention, d.blocked_reason = "blocked", reason
             d.owed += self._email(d.gen + 1, "plan_blocked", reason=reason)
 
         self._transition(view, PLAN, block)
-        self._publish("plan_blocked", key, document.session_id, reason=reason)
+        self._publish("plan_blocked", (view.project, view.number, PLAN), document.session_id, reason=reason)
+
+    def _unrecorded(self, view: PlanView, label: str, target: Document | Card, last: Outgoing, unrecorded) -> None:
+        """The engine's latest message never made it into its session (SPEC-1-2 "Mensagem não gravada"): once
+        `message_grace` passed since its send, it is owed again (same text, fresh stable id, `after` read again), up to
+        MAX_RESENDS times; then the card or PLAN is blocked, or the SPEC gets an alert its next chat clears."""
+        key, current = (view.project, view.number, label), self.clock()
+        if current - self.sent.setdefault(last.stable_id, current) < self.config.message_grace:
+            return
+        self.sent.pop(last.stable_id, None)
+        attempt = (target.last_message or {}).get("attempt", 0) + 1
+        if attempt <= MAX_RESENDS:
+            kind = (target.last_message or {}).get("kind") or "resend"
+
+            def resend(t: Document | Card) -> None:
+                t.last_message = None
+                t.owed.append(self._message(t.gen + 1, last.session_id, last.text, kind, attempt=attempt))
+
+            self._transition(view, label, resend)
+            log.warning("%s PLAN-%03d %s: Omnigent never recorded message %s; resending it (attempt %d)", *key, last.stable_id, attempt)
+            self._publish("message_resent", key, last.session_id, attempt=attempt)
+            return
+        code = unrecorded.error_code
+        reason = f"Omnigent did not record the engine's message after {MAX_RESENDS + 1} sends" + (f" (last error: {code})" if code else "") + "."
+        if isinstance(target, Card):
+            self._block_card(view, label, reason)
+        elif label == PLAN:
+            self._block_plan(view, target, reason + " Regenerate with instructions to resume it.")
+        else:
+            alert = reason + " Send a chat message to resume the specifier."
+
+            def alerted(d: Document) -> None:
+                d.last_message, d.alerts = None, [*d.alerts, alert]
+
+            self._transition(view, SPEC, alerted)
+            log.error("%s PLAN-%03d SPEC: %s", *key[:2], alert)
+            self._publish("spec_alerted", key, last.session_id, reason=alert)
 
     def _session_gone(self, view: PlanView, label: str, document: Document) -> None:
         """The session no longer exists (deleted or archived): a new one is started (keeping the slot of a working
@@ -1291,10 +1349,15 @@ class Engine:
         if observation.gone:
             self._card_session_gone(view, card)
             return
-        if self._record_questions(view, card.id, card, effect.session_id, observation.elicitations) or observation.turn is None:
+        if self._record_questions(view, card.id, card, effect.session_id, observation.elicitations):
             return
         watched = self._watched_card_turn(card, effect.session_id)
         if watched is None or effect.last is None or watched.stable_id != effect.last.stable_id:
+            return
+        if observation.unrecorded is not None:
+            self._unrecorded(view, card.id, card, watched, observation.unrecorded)
+            return
+        if observation.turn is None:
             return
         if card.column == "executing":
             self._generator_turn(view, card, observation)
@@ -1544,6 +1607,9 @@ class Engine:
             return
         if error is not None:
             effect.reply.set_exception(error)
-        else:
-            effect.reply.set_result(session)
+            return
+        effect.reply.set_result(session)
+        view = self._view(*effect.key[:2]) if effect.key is not None and effect.key[2] == SPEC else None
+        if view is not None and view.spec.alerts:  # the user's chat resumes the specifier
+            self._bookkeeping(view, SPEC, lambda d: setattr(d, "alerts", []))
 

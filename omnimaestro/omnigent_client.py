@@ -118,6 +118,14 @@ class TurnEnd:
     error: dict | None = None
 
 
+@dataclass(frozen=True)
+class Unrecorded:
+    """Omnigent never recorded a sent message (e.g. a harness `error` item took its place); `error_code`: the code of
+    the newest `error` item after the message's `after`, if any."""
+
+    error_code: str | None = None
+
+
 def quiescent(snapshot: dict) -> bool:
     """Nothing runs or waits: `idle` (or the sticky `failed`), no active response, no pending elicitation."""
     return interrupt_confirmed(snapshot) and not snapshot.get("pending_elicitations")
@@ -429,6 +437,18 @@ class OmnigentClient:
             return TurnEnd(failed, error) if await self._answer_landed(out.session_id) else None
         # Without a newer item, `failed` may still be the previous turn's sticky status (before this turn's busy edge).
         return TurnEnd(True, error) if failed and (error or {}).get("code") == "runner_disconnected" else None
+
+    async def unrecorded(self, out: Outgoing) -> Unrecorded | None:
+        """Whether the sent `out` never made it into the session (SPEC-1-2 "Mensagem não gravada"): the session is
+        quiescent, `out` is not queued nor among the items after its `after` (by stable id or text; an `error` item there
+        is no answer to it), and the snapshot did not change across the items read. None otherwise."""
+        snapshot = await self._snapshot(out.session_id)
+        if out.pending_id in _queued(snapshot) or not quiescent(snapshot):
+            return None
+        if (await self._locate(out))[0] or not _unchanged(snapshot, await self._snapshot(out.session_id)):
+            return None
+        errors = [item for item in await self.list_all_items(out.session_id, after=out.after) if item.get("type") == "error"]
+        return Unrecorded(errors[-1].get("code") if errors else None)
 
     async def _answer_landed(self, session_id: str) -> bool:
         """Whether the turn's final answer is among the items: the newest item is an assistant message, or nothing

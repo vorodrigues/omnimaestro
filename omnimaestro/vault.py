@@ -248,14 +248,17 @@ class Document:
     owed: list[OwedEffect] = field(default_factory=list)
     held_answers: list[HeldAnswer] = field(default_factory=list)
     blocked_reason: str | None = None
-    # The engine's latest message delivered to `session_id` (an Outgoing: session_id, text, stable_id, after), whose
-    # turn end the engine watches; and when the Plan was created (SPEC.md; the queue for agent slots is oldest first).
+    # The engine's latest message delivered to `session_id` (an Outgoing: session_id, text, stable_id, after, plus its
+    # `kind` and resend `attempt`), whose turn end the engine watches; when the Plan was created (SPEC.md; the queue for
+    # agent slots is oldest first); and the alerts recorded for the user (SPEC.md: a message Omnigent never recorded).
     last_message: dict | None = None
     created_at: str | None = None
+    alerts: list[str] = field(default_factory=list)
 
 
 DOCUMENT_OPTIONAL = (
     "queued_questions", "pending_message", "pending_effect", "pending_email", "briefed_session", "reprompts", "blocked_reason", "last_message", "created_at",
+    "alerts",
 )
 CONTROL = ("gen", "owed", "held_answers")
 
@@ -368,7 +371,7 @@ class Card:
     owed: list[OwedEffect] = field(default_factory=list)
     held_answers: list[HeldAnswer] = field(default_factory=list)
     # The engine's latest message delivered to the card's current session (an Outgoing: session_id, text, stable_id,
-    # after), whose turn end the engine watches; and the alerts recorded for the user (e.g. an orphaned session).
+    # after, plus its `kind` and resend `attempt`), whose turn end the engine watches; and the alerts recorded for the user (e.g. an orphaned session).
     last_message: dict | None = None
     alerts: list[str] = field(default_factory=list)
 

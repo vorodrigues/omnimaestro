@@ -113,7 +113,7 @@ def _item(state, project: str, number: int, label: str, item: Document | Card, c
     session, role = current_session(label, item)
     if isinstance(item, Document):
         column, blocked = ("specification" if label == "SPEC" else "planning"), item.blocked_reason
-        extra = {"kind": label.lower(), "title": label, "status": item.status, "session_ids": [s for s in [item.session_id] if s], "alerts": []}
+        extra = {"kind": label.lower(), "title": label, "status": item.status, "session_ids": [s for s in [item.session_id] if s], "alerts": item.alerts}
         highlight, awaiting = item.attention != "none" or item.status == "under_review", bool(item.held_answers)
     else:
         column = item.column
