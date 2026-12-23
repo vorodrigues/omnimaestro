@@ -21,6 +21,7 @@ class Config:
     max_concurrent_agents: int
     vault_versioning: bool
     smtp: SmtpConfig
+    email: str | None = None  # Gmail API sender and recipient (exclusive with SMTP)
     # Engine robustness (Symphony-style); not startup options. Durations in seconds.
     # A failed session start is retried after min(base * factor ** (attempt - 1), max) until the attempts run out.
     session_start_attempts: int = 5

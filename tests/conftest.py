@@ -88,6 +88,20 @@ def no_smtp_from_environment(monkeypatch):
         monkeypatch.delenv(name)
 
 
+@pytest.fixture(autouse=True)
+def no_gmail_from_environment(tmp_path: Path, monkeypatch):
+    """No real Gmail from tests: no OMNIMAESTRO_EMAIL, and ADC is looked up in an empty temporary gcloud config dir."""
+    monkeypatch.delenv("OMNIMAESTRO_EMAIL", raising=False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path / "gcloud"))
+
+
+@pytest.fixture(autouse=True)
+def no_sleep_assertion(monkeypatch):
+    """The engines under test never start a real `caffeinate` (tests of the assertion set the platform back)."""
+    monkeypatch.setattr("omnimaestro.awake.PLATFORM", "tests")
+
+
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     """Root with a repo with a remote (local bare), a repo without a remote and a plain folder."""

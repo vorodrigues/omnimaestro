@@ -70,3 +70,10 @@ def test_smtp_host_without_sender_or_recipient_fails(tmp_path, capsys):
         parse_config(["--root", str(tmp_path), "--smtp-host", "smtp.example.com", "--smtp-to", "me@example.com"])
     assert exit_info.value.code == 2
     assert "--smtp-host requires --smtp-from and --smtp-to" in capsys.readouterr().err
+
+
+def test_email_with_smtp_host_fails_with_clear_message(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        parse_config(["--root", str(tmp_path), "--email", "me@example.com", "--smtp-host", "smtp.example.com"])
+    assert exit_info.value.code == 2
+    assert "--email and --smtp-host are mutually exclusive" in capsys.readouterr().err

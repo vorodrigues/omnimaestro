@@ -71,6 +71,7 @@ from omnimaestro.agent_context import (
     retry_message, revision_specifier_message, specifier_message,
 )
 from omnimaestro.agents import OmnigentSetup
+from omnimaestro.awake import KeepAwake
 from omnimaestro.config import Config
 from omnimaestro.core import cards as rules
 from omnimaestro.core.cards import ACTIVE_COLUMNS, EVALUATOR, GENERATOR, PROBLEMS, current_session, interrupted, parse_final_json, retry_to, verdict_recorded, working
@@ -238,6 +239,7 @@ class Engine:
         self._tasks: set[asyncio.Task] = set()
         self._authority: asyncio.Task | None = None
         self._ticker: asyncio.Task | None = None
+        self.awake = KeepAwake()  # held while an agent slot is in use (SPEC-3 "Máquina acordada")
 
     # --- Lifecycle ----------------------------------------------------------------
 
@@ -254,6 +256,7 @@ class Engine:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.hints.close()
+        self.awake.release()
         while not self.inbox.empty():
             message = self.inbox.get_nowait()
             if isinstance(message, (Command, ToolCall)) and not message.reply.done():
@@ -516,6 +519,7 @@ class Engine:
                     live_session = document.session_id if label == view.label else None
                     self._guarded(f"the owed effects of {view.project} {view.vault.id} {label}", lambda: self._emit_owed(view, label, document, live_session))
         self._schedule(live, unreadable)
+        self.awake.hold(self._in_use(live, unreadable) > 0)
         observed: dict[str, Observe] = {}
         for view in live:
             document = view.document(view.label) if view.label else None

@@ -1,4 +1,4 @@
-"""Notifications: four deterministic templates sent through pluggable channels (SMTP for now), off the caller's path.
+"""Notifications: four deterministic templates sent through pluggable channels (SMTP or Gmail), off the caller's path.
 
 Deep link to a card, opened by the UI as the card modal:
     http://localhost:<port>/?project=<name>&plan=<nnn>&card=<SPEC|PLAN|CARD-kk>
@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlencode
 
 from omnimaestro.config import Config, SmtpConfig
+from omnimaestro.gmail import GmailChannel
 from omnimaestro.vault import MAX_ITERATIONS, Card, Document
 
 if TYPE_CHECKING:
@@ -187,7 +188,7 @@ def render_plan_blocked(base_url: str, project: str, plan: int, reason: str) -> 
 class Notifier:
     """Called by the engine for each of the four events. Renders in the caller's thread and sends in the background.
 
-    Without channels (no SMTP configured) nothing is sent: the notifications live only in the UI.
+    Without channels (no SMTP nor Gmail configured) nothing is sent: the notifications live only in the UI.
     Each call returns the Future of the send (None without channels); failures are logged, never raised.
     """
 
@@ -199,7 +200,12 @@ class Notifier:
 
     @classmethod
     def from_config(cls, config: Config) -> Notifier:
-        return cls(f"http://localhost:{config.port}", [SmtpChannel(config.smtp)] if config.smtp.host else [])
+        """With `--email`, raises GmailCredentialsError when the credentials are missing, unscoped or rejected."""
+        if config.email:
+            channels = [GmailChannel(config.email)]
+        else:
+            channels = [SmtpChannel(config.smtp)] if config.smtp.host else []
+        return cls(f"http://localhost:{config.port}", channels)
 
     def spec_submitted(self, project: str, plan: int, document: Document) -> Future | None:
         return self._dispatch(lambda: render_document_submitted(self.base_url, project, plan, "SPEC", document))

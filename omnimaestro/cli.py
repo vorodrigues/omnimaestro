@@ -10,6 +10,7 @@ import uvicorn
 from omnimaestro.agents import setup_omnigent
 from omnimaestro.app import create_app
 from omnimaestro.config import Config, SmtpConfig
+from omnimaestro.gmail import GmailCredentialsError
 from omnimaestro.omnigent import OmnigentError, ensure_omnigent
 from omnimaestro.projects import discover_projects
 from omnimaestro.vault import init_project_vault
@@ -69,6 +70,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_flag("OMNIMAESTRO_SMTP_STARTTLS"),
         help="Use STARTTLS [env: OMNIMAESTRO_SMTP_STARTTLS=1|true|yes|on]",
     )
+
+    gmail = parser.add_argument_group("email (Gmail)", "Sends through the Gmail API with the gcloud Application Default Credentials.")
+    gmail.add_argument(
+        "--email",
+        metavar="ADDR",
+        default=env("OMNIMAESTRO_EMAIL"),
+        help="Gmail address that sends and receives the emails; exclusive with --smtp-host [env: OMNIMAESTRO_EMAIL]",
+    )
     return parser
 
 
@@ -78,6 +87,8 @@ def parse_config(argv: list[str] | None = None) -> Config:
     root = args.root.expanduser().resolve()
     if not root.is_dir():
         parser.error(f"--root {args.root} is not an existing directory")
+    if args.email and args.smtp_host:
+        parser.error("--email and --smtp-host are mutually exclusive (also through OMNIMAESTRO_EMAIL and OMNIMAESTRO_SMTP_HOST)")
     if args.smtp_host and not (args.smtp_from and args.smtp_to):
         parser.error("--smtp-host requires --smtp-from and --smtp-to (or OMNIMAESTRO_SMTP_FROM and OMNIMAESTRO_SMTP_TO)")
     return Config(
@@ -95,6 +106,7 @@ def parse_config(argv: list[str] | None = None) -> Config:
             to_addr=args.smtp_to,
             starttls=args.smtp_starttls,
         ),
+        email=args.email,
     )
 
 
@@ -104,7 +116,10 @@ def main(argv: list[str] | None = None) -> None:
     projects = discover_projects(config.root)
     for project in projects:
         init_project_vault(project.path, config.vault_versioning)
-    app = create_app(config, projects)
+    try:
+        app = create_app(config, projects)  # with --email, validates the credentials
+    except GmailCredentialsError as error:
+        sys.exit(f"omnimaestro: error: {error}")
     # Turn SIGTERM into an exception so the stack unwinds and a started Omnigent is stopped.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
     try:
