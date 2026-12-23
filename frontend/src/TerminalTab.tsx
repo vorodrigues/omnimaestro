@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { cardPath } from "./api";
+import { cardPath, revisionQuery } from "./api";
 import type { Selection } from "./Board";
 
 // The card's current session terminal, read-only (WS C/terminal: binary ANSI frames down, only resize messages up),
@@ -31,7 +31,7 @@ export default function TerminalTab({ s }: { s: Selection }) {
     term.textarea?.setAttribute("name", "terminal-input"); // xterm's hidden input (stdin is disabled)
     term.textarea?.setAttribute("autocomplete", "off");
     const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${scheme}://${window.location.host}${cardPath(s)}/terminal`);
+    const ws = new WebSocket(`${scheme}://${window.location.host}${cardPath(s)}/terminal${revisionQuery(s)}`);
     ws.binaryType = "arraybuffer";
     const resize = () => {
       try {

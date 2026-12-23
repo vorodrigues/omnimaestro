@@ -4,11 +4,12 @@ import Board, { type Selection } from "./Board";
 import CardModal from "./CardModal";
 import FilterBar from "./FilterBar";
 
-// The card of the deep link `/?project=<name>&plan=<nnn>&card=<SPEC|PLAN|CARD-kk>` (the detail modal opens on it).
+// The card of the deep link `/?project=<name>&plan=<nnn>&card=<SPEC|PLAN|CARD-kk>[&revision=<r>]` (the detail modal
+// opens on it; a SPEC/PLAN of the given revision, default the latest).
 function selectionFromUrl(): Selection | null {
   const params = new URLSearchParams(window.location.search);
-  const [project, plan, card] = [params.get("project"), params.get("plan"), params.get("card")];
-  return project && plan && card ? { project, plan: Number(plan), card } : null;
+  const [project, plan, card, revision] = [params.get("project"), params.get("plan"), params.get("card"), params.get("revision")];
+  return project && plan && card ? { project, plan: Number(plan), card, ...(revision ? { revision: Number(revision) } : {}) } : null;
 }
 
 export default function App() {
@@ -107,7 +108,7 @@ export default function App() {
       )}
       {selected && (
         <CardModal
-          key={`${selected.project}/${selected.plan}/${selected.card}`} selection={selected} tick={planTick} onClose={close} onChanged={refresh}
+          key={`${selected.project}/${selected.plan}/${selected.card}/${selected.revision ?? ""}`} selection={selected} tick={planTick} onClose={close} onChanged={refresh}
         />
       )}
     </div>

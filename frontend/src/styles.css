@@ -204,6 +204,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 }
 .card.selected { outline: 2px solid var(--ring); outline-offset: 1px; }
 .card-top { display: flex; justify-content: space-between; gap: 6px; align-items: center; }
+.card-top .badge.revision { margin-right: auto; font-family: var(--font-mono); }
 .card-id { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 500; }
 .card-title { margin-top: 2px; }
 .status { font-size: var(--text-sm); white-space: nowrap; font-weight: 500; }
@@ -270,9 +271,12 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .plan-modal { max-width: 480px; }
 .plan-modal .field { display: flex; flex-direction: column; gap: 4px; }
 .plan-modal .field > span { font-size: var(--text-sm); font-weight: 500; color: var(--muted-foreground); }
+.fix-modal { max-width: 640px; }
+.fix-modal textarea[name="feedback"] { font-family: var(--font-mono); font-size: var(--text-sm); }
 
 .card-modal { max-width: min(1040px, 100%); height: min(88vh, 920px); display: flex; flex-direction: column; }
 .card-modal .card-id { font-family: var(--font-mono); font-size: 0.85em; }
+.card-modal .dialog-title .badge.revision { margin-left: 8px; vertical-align: middle; font-family: var(--font-mono); }
 
 /* Tabs (relativeTime-*.js tabs-list default: bg-muted rounded-lg p-[3px] h-8; trigger rounded-md px-1.5 font-medium
    text-foreground/60, active bg-background text-foreground shadow-sm; dark active border-input bg-input/30). */

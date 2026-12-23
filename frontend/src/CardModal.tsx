@@ -73,7 +73,9 @@ export default function CardModal({ selection, tick, onClose, onChanged }: Props
       <div className="dialog card-modal" role="dialog" aria-modal="true" aria-labelledby="card-modal-title" data-card={selection.card}>
         <div className="dialog-header">
           <h2 className="dialog-title" id="card-modal-title">
-            <span className="card-id">{selection.card}</span> {detail?.kind === "card" ? detail.title : ""}
+            <span className="card-id">{selection.card}</span>
+            {selection.revision && <span className="badge revision" data-revision={selection.revision}>r{selection.revision}</span>}
+            {" "}{detail?.kind === "card" ? detail.title : ""}
           </h2>
           <div className="dialog-description">
             {selection.project} · {planId}
@@ -250,7 +252,19 @@ function DocumentDetails({ s, detail, onUpdate, onRejected, setConfirm }: DocPro
     }
     run(async () => done(await regenerate(s, seen.version, edits, instructions.trim())));
   };
-  const onReject = () => setConfirm({
+  // Revision 1 deletes the whole Plan; a revision r >= 2 discards only that revision (SPEC-3 "`Reject` de uma revision").
+  const revision = detail.revision && detail.revision > 1 ? detail.revision : undefined;
+  const onReject = () => setConfirm(revision ? {
+    title: `Reject revision ${revision} of PLAN-${String(s.plan).padStart(3, "0")}?`,
+    message: `Only revision ${revision} will be discarded: its SPEC and PLAN are removed (the removal is committed) and its Omnigent sessions archived. `
+      + "The Plan, its earlier revisions, cards and pull request stay as they were.",
+    confirmLabel: "Reject the revision",
+    destructive: true,
+    onConfirm: () => run(async () => {
+      await rejectPlan(s, revision);
+      onRejected();
+    }),
+  } : {
     title: `Reject PLAN-${String(s.plan).padStart(3, "0")}?`,
     message: "The whole Plan will be deleted: its vault folder, worktrees and local branches. Its Omnigent sessions are archived. This cannot be undone.",
     confirmLabel: "Reject the Plan",

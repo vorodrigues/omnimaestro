@@ -682,6 +682,16 @@ class PlanVault:
             self._sync()
             return revision
 
+    def remove_revision(self, revision: int) -> None:
+        """Delete SPEC-r<r>.md and PLAN-r<r>.md of the latest revision r >= 2 while its PLAN is not approved: the Plan is
+        back to the previous revision (SPEC-3 "`Reject` de uma revision")."""
+        with _LOCK:
+            if revision < 2 or revision != self.revision or self.stage() == "execution":
+                raise FrozenFileError(f"{self.id}: revision {revision} cannot be rejected (only the latest revision r >= 2, before its PLAN is approved)")
+            self.document_path("PLAN", revision).unlink(missing_ok=True)
+            self.document_path("SPEC", revision).unlink()
+            self._sync()
+
     def card_ids(self) -> frozenset[str]:
         """Every card id with a file (from the file names: no card is read)."""
         return frozenset(f"CARD-{m.group(1)}" for p in self.cards_dir.glob("CARD-*.md") if (m := CARD_FILE_RE.match(p.name))) if self.cards_dir.is_dir() else frozenset()

@@ -20,6 +20,7 @@ export type Item = {
   blocked_reason: string | null;
   alerts: string[];
   iteration?: number;
+  revision?: number | null; // a SPEC/PLAN's revision; the revision whose PLAN created a card
   retry_to?: "executing" | "reviewing"; // blocked cards only (absent from an older engine)
   updated_at: string;
   active: boolean;
@@ -38,6 +39,9 @@ export type PlanView = {
   pr_state: PrState | null; // null until the PR is opened
   pr_refusal: MergeRefusal | null; // the last refused Merge, kept until the next one
   merge_blocked: string | null; // why Merge is unavailable for an open PR
+  propose_fix: boolean; // Propose fix available: a refusal recorded, the PR open, no revision in progress
+  revision: number; // the latest revision
+  revisions: { revision: number; spec: Item; plan: Item | null }[]; // oldest first
   active: boolean;
   items: Item[];
 };
@@ -114,12 +118,15 @@ export const createProject = (name: string, remote: string, mode: "create" | "cl
 export const mergePlan = (project: string, number: number) =>
   post<{ state: PrState; refusal: MergeRefusal | null }>(`/api/projects/${encodeURIComponent(project)}/plans/${number}/merge`, {});
 
+export const proposeFix = (project: string, number: number, feedback: string, instructions: string) =>
+  post<{ revision: number }>(`/api/projects/${encodeURIComponent(project)}/plans/${number}/propose-fix`, { feedback, instructions });
+
 export const createPlan = (project: string, title: string, description: string) =>
   post<PlanView>(`/api/projects/${encodeURIComponent(project)}/plans`, { title, description });
 
 // --- Card detail (the modal): `GET C`, its actions, chat and terminal (C = cardPath) ---
 
-type Selection = { project: string; plan: number; card: string };
+type Selection = { project: string; plan: number; card: string; revision?: number };
 
 export type AskedQuestion = {
   question: string;
@@ -167,7 +174,10 @@ export type ChatItem = {
 export const cardPath = ({ project, plan, card }: Selection) =>
   `/api/projects/${encodeURIComponent(project)}/plans/${plan}/cards/${encodeURIComponent(card)}`;
 
-export const fetchCard = (s: Selection) => request<Detail>(cardPath(s));
+// A SPEC/PLAN of a given revision (default: the latest).
+export const revisionQuery = (s: Selection) => (s.revision ? `?revision=${s.revision}` : "");
+
+export const fetchCard = (s: Selection) => request<Detail>(`${cardPath(s)}${revisionQuery(s)}`);
 
 export const approve = (s: Selection, expected_updated_at: string, edits: string | null) =>
   post<Detail>(`${cardPath(s)}/approve`, { expected_updated_at, edits });
@@ -175,13 +185,15 @@ export const approve = (s: Selection, expected_updated_at: string, edits: string
 export const regenerate = (s: Selection, expected_updated_at: string, edits: string | null, instructions: string) =>
   post<Detail>(`${cardPath(s)}/regenerate`, { expected_updated_at, edits, instructions });
 
-export const rejectPlan = (s: Selection) => post<unknown>(`/api/projects/${encodeURIComponent(s.project)}/plans/${s.plan}/reject`, {});
+// Revision 1: the whole Plan; a revision r >= 2: only that revision.
+export const rejectPlan = (s: Selection, revision?: number) =>
+  post<unknown>(`/api/projects/${encodeURIComponent(s.project)}/plans/${s.plan}/reject`, revision ? { revision } : {});
 
 export const answer = (s: Selection, elicitation_id: string, action: "accept" | "decline", content: Record<string, string | string[]> | null) =>
   post<Detail>(`${cardPath(s)}/answer`, { elicitation_id, action, content });
 
 export const retry = (s: Selection, instructions: string) => post<Detail>(`${cardPath(s)}/retry`, { instructions: instructions.trim() || null });
 
-export const sendChat = (s: Selection, text: string) => post<{ session_id: string }>(`${cardPath(s)}/chat`, { text });
+export const sendChat = (s: Selection, text: string) => post<{ session_id: string }>(`${cardPath(s)}/chat${revisionQuery(s)}`, { text });
 
-export const fetchChat = (s: Selection) => request<{ session_id: string; items: ChatItem[] }>(`${cardPath(s)}/chat`);
+export const fetchChat = (s: Selection) => request<{ session_id: string; items: ChatItem[] }>(`${cardPath(s)}/chat${revisionQuery(s)}`);

@@ -26,6 +26,7 @@ TRANSITIONS = {
     "card_merged": "{card} merged",
     "card_done": "{card} done",
     "card_blocked": "{card} blocked",
+    "revision_rejected": "revision rejected",
 }
 
 ACTIONS_JOB_RE = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")

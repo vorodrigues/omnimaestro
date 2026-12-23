@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { createPlan, createProject } from "./api";
+import { createPlan, createProject, type PlanView, proposeFix } from "./api";
 
 type FormProps = { onClose: () => void; onCreated: () => void };
 
@@ -64,6 +64,52 @@ export function PlanForm({ project, ...props }: FormProps & { project: string })
         <div className="dialog-footer">
           <button type="button" className="btn" onClick={close} disabled={busy}>Cancel</button>
           <button type="submit" className="btn primary" disabled={busy}>{busy ? "Creating..." : "Create Plan"}</button>
+        </div>
+      </form>
+    </div>,
+    document.body,
+  );
+}
+
+// `Propose fix` (SPEC-3 "Criação por `Propose fix`"), in the `+ Plan` modal's pattern: the last refusal's PR feedback
+// (editable) and optional instructions, at least one of them; creates the next revision of the Plan.
+export function ProposeFixForm({ plan, feedback: refusal, ...props }: FormProps & { plan: PlanView; feedback: string }) {
+  const [feedback, setFeedback] = useState(refusal);
+  const [instructions, setInstructions] = useState("");
+  const { busy, error, submit } = useSubmit(props);
+  const close = busy ? () => {} : props.onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [close]);
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    submit(
+      () => (!feedback.trim() && !instructions.trim() ? "Enter the PR feedback or additional instructions." : null),
+      () => proposeFix(plan.project, plan.number, feedback.trim(), instructions.trim()),
+    );
+  };
+  return createPortal(
+    <div className="dialog-overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
+      <form className="dialog plan-modal fix-modal" role="dialog" aria-modal="true" aria-labelledby="fix-modal-title" onSubmit={onSubmit} noValidate>
+        <div className="dialog-header">
+          <h2 className="dialog-title" id="fix-modal-title">Propose fix</h2>
+          <div className="dialog-description">{plan.project} · {plan.id} · revision {plan.revision + 1}</div>
+          <button type="button" className="btn ghost icon dialog-close" onClick={close} aria-label="Close">✕</button>
+        </div>
+        <label className="field">
+          <span>PR feedback</span>
+          <textarea className="input" name="feedback" autoComplete="off" rows={10} value={feedback} onChange={(e) => setFeedback(e.target.value)} autoFocus />
+        </label>
+        <label className="field">
+          <span>Additional instructions (optional)</span>
+          <textarea className="input" name="instructions" autoComplete="off" rows={3} value={instructions} onChange={(e) => setInstructions(e.target.value)} />
+        </label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <div className="dialog-footer">
+          <button type="button" className="btn" onClick={close} disabled={busy}>Cancel</button>
+          <button type="submit" className="btn primary" disabled={busy}>{busy ? "Creating..." : "Create revision"}</button>
         </div>
       </form>
     </div>,

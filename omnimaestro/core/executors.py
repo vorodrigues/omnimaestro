@@ -150,8 +150,9 @@ class Executors:
 
         return await asyncio.to_thread(merge)
 
-    async def _Publish(self, effect: Publish) -> str | None:
-        """The new PR URL; None when `PR.md` already records the PR (the later commits, if any, were pushed)."""
+    async def _Publish(self, effect: Publish) -> str | bool | None:
+        """The new PR URL; when `PR.md` already records the PR, True once the later commits were pushed, None when there
+        were none."""
         project, number, _ = effect.key
         git = self.registry.gits[project]
 
@@ -159,6 +160,7 @@ class Executors:
             if effect.vault.pull_request():
                 if git.plan_unpushed(number):
                     git.push_plan(number)
+                    return True
                 return None
             return git.publish_plan(number, effect.title, effect.body)
 

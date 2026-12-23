@@ -70,6 +70,15 @@ class Answer(BaseModel):
     elicitation_id: str | None = None  # default: the current question
 
 
+class Rejection(BaseModel):
+    revision: int | None = None  # the revision the user rejects (default: the latest)
+
+
+class ProposeFix(BaseModel):
+    feedback: str = ""  # the PR feedback, prefilled from the last refusal and editable
+    instructions: str = ""
+
+
 class Retry(BaseModel):
     instructions: str | None = None
 
@@ -180,16 +189,18 @@ def plan_view(state, project: str, path: Path, cutoff: datetime, errors: dict[st
 
 def _pull_request_state(state, project: str, vault: PlanVault, in_progress: bool) -> dict:
     """`pr_state` (null until published), `pr_refusal` (the last merge refusal: reason, message, checks, comments and
-    feedback) and `merge_blocked` (why Merge is unavailable for an open PR, else null)."""
+    feedback), `merge_blocked` (why Merge is unavailable for an open PR, else null) and `propose_fix` (available: a
+    refusal recorded, the PR open and no revision in progress)."""
     if vault.pull_request() is None:
-        return {"pr_state": None, "pr_refusal": None, "merge_blocked": None}
+        return {"pr_state": None, "pr_refusal": None, "merge_blocked": None, "propose_fix": False}
     record, blocked = state.registry.pr_states.read(project, vault.number), None
     if record["state"] == "open":
         if in_progress:
             blocked = "A revision is in progress"
         elif state.registry.gits[project].plan_unpushed(vault.number):
             blocked = UNPUSHED
-    return {"pr_state": record["state"], "pr_refusal": record["refusal"], "merge_blocked": blocked}
+    propose_fix = record["state"] == "open" and record["refusal"] is not None and not in_progress
+    return {"pr_state": record["state"], "pr_refusal": record["refusal"], "merge_blocked": blocked, "propose_fix": propose_fix}
 
 
 def _plan_number(text: str | None) -> int | None:
@@ -262,14 +273,17 @@ def _card_id(card: str) -> str:
     return card
 
 
-def _read(state, project: str, number: int, card: str) -> tuple[PlanVault, Document | Card]:
+def _read(state, project: str, number: int, card: str, revision: int | None = None) -> tuple[PlanVault, Document | Card]:
+    """The card; SPEC and PLAN of `revision` (default: the latest)."""
     _project(state, project)
     _card_id(card)
     try:
         vault = state.registry.plan_vault(project, number)
         if (vault.path / REJECTING).exists():
             raise HTTPException(404, f"{project} {vault.id} is being rejected")
-        item = vault.read_spec() if card == "SPEC" else vault.read_plan() if card == "PLAN" else vault.read_card(card)
+        if revision is not None and card in ("SPEC", "PLAN") and revision not in vault.revisions():
+            raise HTTPException(404, f"{project} {vault.id} has no revision {revision}")
+        item = vault.read_spec(revision) if card == "SPEC" else vault.read_plan(revision) if card == "PLAN" else vault.read_card(card)
     except VaultError as error:
         raise HTTPException(404, str(error)) from None
     if item is None:
@@ -277,10 +291,11 @@ def _read(state, project: str, number: int, card: str) -> tuple[PlanVault, Docum
     return vault, item
 
 
-def detail(state, project: str, number: int, card: str) -> dict:
-    """The item as on the board, plus what the detail modal shows: the document, or the card's tasks, criteria and log."""
-    vault, item = _read(state, project, number, card)
-    view = _item(state, project, number, card, item, datetime.now(timezone.utc) - parse_window(DEFAULT_WINDOW), vault.revision)
+def detail(state, project: str, number: int, card: str, revision: int | None = None) -> dict:
+    """The item as on the board, plus what the detail modal shows: the document (of `revision`, default the latest),
+    or the card's tasks, criteria and log."""
+    vault, item = _read(state, project, number, card, revision)
+    view = _item(state, project, number, card, item, datetime.now(timezone.utc) - parse_window(DEFAULT_WINDOW), revision or vault.revision)
     if isinstance(item, Document):
         return view | {"body": item.body, "description": item.description}
     return view | {
@@ -291,8 +306,8 @@ def detail(state, project: str, number: int, card: str) -> dict:
     }
 
 
-def _session(state, project: str, number: int, card: str) -> str:
-    _, item = _read(state, project, number, card)
+def _session(state, project: str, number: int, card: str, revision: int | None = None) -> str:
+    _, item = _read(state, project, number, card, revision)
     session, _ = current_session(card, item)
     if session is None:
         raise HTTPException(404, f"{card} has no agent session yet")
@@ -377,12 +392,27 @@ def api_router() -> APIRouter:
         return plan_view(state, project, vault.path, datetime.now(timezone.utc) - parse_window(DEFAULT_WINDOW), {})
 
     @router.post("/projects/{project}/plans/{number}/reject", status_code=202)
-    async def post_reject(request: Request, project: str, number: int) -> dict:
+    async def post_reject(request: Request, project: str, number: int, body: Rejection | None = None) -> dict:
+        """Revision 1: the whole Plan (`rejecting`). A revision r >= 2 in Specification or Planning: only its documents
+        and sessions (`revision` = r; the Plan stays)."""
         state = request.app.state
         _project(state, project)
-        await _act(_engine(state).reject(project, number))
+        revision = await _act(_engine(state).reject(project, number, body.revision if body else None))
+        if revision is not None:
+            return {"project": project, "number": number, "rejecting": False, "revision": revision}
         state.events.publish(Event("plan_rejecting", project, number))
         return {"project": project, "number": number, "rejecting": True}
+
+    @router.post("/projects/{project}/plans/{number}/propose-fix", status_code=201)
+    async def post_propose_fix(request: Request, project: str, number: int, body: ProposeFix) -> dict:
+        """Create revision r = latest + 1 from the last merge refusal: needs the feedback or the instructions, a refusal
+        recorded, the PR open and no revision in progress (409 otherwise)."""
+        state = request.app.state
+        _project(state, project)
+        if state.registry.pr_states.read(project, number)["refusal"] is None:
+            raise HTTPException(409, f"{project} PLAN-{number:03d} has no merge refusal to fix")
+        revision = await _act(_engine(state).create_revision(project, number, body.feedback, body.instructions))
+        return {"project": project, "number": number, "revision": revision}
 
     @router.post("/projects/{project}/plans/{number}/merge")
     async def post_merge(request: Request, project: str, number: int) -> dict:
@@ -396,8 +426,8 @@ def api_router() -> APIRouter:
         return {"project": project, "number": number, **result}
 
     @router.get(card_path)
-    def get_card(request: Request, project: str, number: int, card: str) -> dict:
-        return detail(request.app.state, project, number, card)
+    def get_card(request: Request, project: str, number: int, card: str, revision: int | None = None) -> dict:
+        return detail(request.app.state, project, number, card, revision)
 
     @router.post(card_path + "/approve")
     async def post_approve(request: Request, project: str, number: int, card: str, body: Approval) -> dict:
@@ -428,25 +458,27 @@ def api_router() -> APIRouter:
         return detail(state, project, number, card)
 
     @router.post(card_path + "/chat", status_code=202)
-    async def post_chat(request: Request, project: str, number: int, card: str, body: ChatMessage) -> dict:
+    async def post_chat(request: Request, project: str, number: int, card: str, body: ChatMessage, revision: int | None = None) -> dict:
         state = request.app.state
-        _read(state, project, number, card)
+        vault, _ = _read(state, project, number, card, revision)
+        if revision is not None and card in ("SPEC", "PLAN") and revision != vault.revision:
+            raise HTTPException(409, f"{card} of revision {revision} belongs to an earlier revision; its session takes no messages")
         return {"session_id": await _act(_engine(state).chat(project, number, card, body.text))}
 
     @router.get(card_path + "/chat")
-    async def get_chat(request: Request, project: str, number: int, card: str, after: str | None = None) -> dict:
+    async def get_chat(request: Request, project: str, number: int, card: str, after: str | None = None, revision: int | None = None) -> dict:
         """The history of the card's current session (Omnigent items, oldest first; `after` = an item id)."""
         state = request.app.state
-        session = _session(state, project, number, card)
+        session = _session(state, project, number, card, revision)
         async with OmnigentClient(state.config.omnigent_url) as client:
             items = await _act(client.list_all_items(session, after=after))
         return {"session_id": session, "items": items}
 
     @router.get(card_path + "/chat/stream")
-    async def get_chat_stream(request: Request, project: str, number: int, card: str) -> StreamingResponse:
+    async def get_chat_stream(request: Request, project: str, number: int, card: str, revision: int | None = None) -> StreamingResponse:
         """The live Omnigent events of the card's current session (no replay: read `/chat` after `omnimaestro.ready`)."""
         state = request.app.state
-        session = _session(state, project, number, card)
+        session = _session(state, project, number, card, revision)
 
         async def relay():
             yield _sse({"event": "omnimaestro.ready", "data": {"session_id": session}})
@@ -461,12 +493,12 @@ def api_router() -> APIRouter:
         return StreamingResponse(relay(), media_type="text/event-stream", headers=SSE_HEADERS)
 
     @router.websocket(card_path + "/terminal")
-    async def terminal(websocket: WebSocket, project: str, number: int, card: str) -> None:
+    async def terminal(websocket: WebSocket, project: str, number: int, card: str, revision: int | None = None) -> None:
         """The card's current session terminal, read-only: binary ANSI frames out; only resize messages go in."""
         state = websocket.app.state
         await websocket.accept()
         try:
-            session = _session(state, project, number, card)
+            session = _session(state, project, number, card, revision)
             async with OmnigentClient(state.config.omnigent_url) as client:
                 terminals = [t["id"] for t in await client.list_terminals(session)]
                 if not terminals:

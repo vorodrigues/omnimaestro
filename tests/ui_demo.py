@@ -8,7 +8,9 @@ agent through MCP: `curl -X POST :PORT/mcp -H 'X-Omnimaestro-Session: <session_i
 by default, `count: 3` for three). `POST :PORT/demo/iterations` plays a new `with-remote` Plan to its Backlog and has its CARD-01
 rejected 3 times (blocked; Retry it from the modal), while its CARD-03 runs its first attempt. `POST /demo/published` plays a
 new one-card `with-remote` Plan to its open PR; `POST /demo/github {refuse, delay?}` makes the simulated GitHub refuse the next
-Merge (a failing check, comments and a review) or accept it, answering after `delay` seconds.
+Merge (a failing check, comments and a review) or accept it, answering after `delay` seconds. `POST /demo/revision {plan, to}`
+plays the latest revision of that Plan (after `Propose fix`): its specifier submits a SPEC, approved, and its planner a PLAN
+(CARD-02), left under review (`to: planning`) or approved, its cards created (`to: cards`).
 """
 
 import asyncio
@@ -99,7 +101,8 @@ def fake_controls(app, fake) -> None:
     import time
 
     from test_core_cards import assigned, evaluate, finish, generate, to_backlog
-    from test_core import until
+    from test_core import PROJECT, briefed, mcp, until
+    from test_core_revisions import REVISION_PLAN, REVISION_SPEC
     from test_core_merge import ONE_CARD_PLAN
     from test_gitops import refuse_with_a_failed_check
 
@@ -140,6 +143,20 @@ def fake_controls(app, fake) -> None:
         await until(lambda: vault.pull_request() is not None)
         return {"plan": vault.number, "pull_request": vault.pull_request()}
 
+    async def revision(body: dict = Body(...)) -> dict:
+        number, engine = int(body["plan"]), app.state.engine
+        vault = app.state.registry.plan_vault(PROJECT, number)
+        specifier = await briefed(vault, "SPEC")
+        await mcp(app, specifier, "spec_submit", REVISION_SPEC)
+        fake.reply(specifier, "SPEC submitted.")
+        await engine.approve(PROJECT, number, "SPEC")
+        planner = await briefed(vault, "PLAN")
+        await mcp(app, planner, "plan_submit", REVISION_PLAN)
+        fake.reply(planner, "PLAN submitted.")
+        if body.get("to") == "cards":
+            await engine.approve(PROJECT, number, "PLAN")
+        return {"plan": number, "revision": vault.revision, "stage": vault.stage()}
+
     def github(body: dict = Body(...)) -> dict:
         prs = app.state.prs
         if body.get("refuse"):
@@ -150,7 +167,8 @@ def fake_controls(app, fake) -> None:
         prs.view = lambda repo, url: (time.sleep(delay), view(prs, repo, url))[1]
         return {}
 
-    routes = (("/demo/reply", reply), ("/demo/ask", ask), ("/demo/iterations", iterations), ("/demo/published", published), ("/demo/github", github))
+    routes = (("/demo/reply", reply), ("/demo/ask", ask), ("/demo/iterations", iterations), ("/demo/published", published), ("/demo/github", github),
+              ("/demo/revision", revision))
     for path, handler in routes:
         app.add_api_route(path, handler, methods=["POST"])
         app.router.routes.insert(0, app.router.routes.pop())  # ahead of the UI mount at `/`

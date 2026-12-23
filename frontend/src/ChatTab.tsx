@@ -1,5 +1,5 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
-import { type ChatItem, cardPath, fetchChat, sendChat } from "./api";
+import { type ChatItem, cardPath, fetchChat, revisionQuery, sendChat } from "./api";
 import type { Selection } from "./Board";
 
 // Chat with the card's current session, as Omnigent's: the history (GET C/chat) refreshed on the live events of the
@@ -48,7 +48,7 @@ export default function ChatTab({ s }: { s: Selection }) {
       timer = window.setTimeout(load, 150);
     };
     const connect = () => {
-      source = new EventSource(`${cardPath(s)}/chat/stream`);
+      source = new EventSource(`${cardPath(s)}/chat/stream${revisionQuery(s)}`);
       source.onmessage = (message) => {
         const { event, data } = JSON.parse(message.data) as { event: string; data: Record<string, unknown> };
         if (event === "omnimaestro.ready") {

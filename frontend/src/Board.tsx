@@ -1,8 +1,8 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { attempt, type Board as BoardData, type Column, type DocStatus, type Filters, type Item, mergePlan, type PlanView, type ProjectRow } from "./api";
-import { PlanForm, ProjectForm } from "./Forms";
+import { PlanForm, ProposeFixForm, ProjectForm } from "./Forms";
 
-export type Selection = { project: string; plan: number; card: string };
+export type Selection = { project: string; plan: number; card: string; revision?: number }; // revision: of a SPEC/PLAN
 
 const COLUMNS: [Column, string][] = [
   ["specification", "Specification"],
@@ -56,7 +56,9 @@ export default function Board({ board, allProjects, filters, selected, onSelect,
           ))}
         </div>
         {board.projects.map((project) => (
-          <ProjectBlock key={project.name} project={project} expansion={expansion} selected={selected} onSelect={onSelect} onChanged={onChanged} />
+          <ProjectBlock
+            key={project.name} project={project} activeCards={filters.activeCards} expansion={expansion} selected={selected} onSelect={onSelect} onChanged={onChanged}
+          />
         ))}
         {board.projects.length === 0 && <div className="board-foot muted">No Projects match the filters.</div>}
         <div className="board-foot">
@@ -104,12 +106,25 @@ function useExpansion() {
   return { isExpanded, choose };
 }
 
-type BlockProps = { project: ProjectRow; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"]; onChanged: () => void };
+type BlockProps = {
+  project: ProjectRow; activeCards: boolean; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"]; onChanged: () => void;
+};
 
-function ProjectBlock({ project, expansion, selected, onSelect, onChanged }: BlockProps) {
+// The Plan's cards with one SPEC and one PLAN card per revision, the latest first (SPEC-3 "UI"); the earlier
+// revisions' documents follow the Active cards filter as the latest's do (filtered by the API).
+function planCards(plan: PlanView, activeCards: boolean): Item[] {
+  const earlier = (plan.revisions ?? []).filter((r) => r.revision !== plan.revision).reverse();
+  const docs = (kind: Item["kind"]) => [
+    ...plan.items.filter((i) => i.kind === kind),
+    ...earlier.map((r) => (kind === "spec" ? r.spec : r.plan)).filter((i): i is Item => i !== null && (i.active || !activeCards)),
+  ];
+  return [...docs("spec"), ...docs("plan"), ...plan.items.filter((i) => i.kind === "card")];
+}
+
+function ProjectBlock({ project, activeCards, expansion, selected, onSelect, onChanged }: BlockProps) {
   const key = `project:${project.name}`;
   const expanded = expansion.isExpanded(key, () => project.plans.some(startsExpanded));
-  const items = project.plans.flatMap((plan) => plan.items);
+  const items = project.plans.flatMap((plan) => planCards(plan, activeCards));
   return (
     <section className="project-block" role="rowgroup" data-project={project.name} aria-label={project.name}>
       <div className="row-head project-head" role="rowheader" data-expanded={expanded}>
@@ -124,7 +139,9 @@ function ProjectBlock({ project, expansion, selected, onSelect, onChanged }: Blo
       {expanded && (
         <>
           {project.plans.map((plan) => (
-            <PlanRow key={plan.number} plan={plan} expansion={expansion} selected={selected} onSelect={onSelect} onChanged={onChanged} />
+            <PlanRow
+              key={plan.number} plan={plan} activeCards={activeCards} expansion={expansion} selected={selected} onSelect={onSelect} onChanged={onChanged}
+            />
           ))}
           {project.plans.length === 0 && <div className="wide-row muted"><span>No Plans match the filters.</span></div>}
           <div className="wide-row">
@@ -136,11 +153,15 @@ function ProjectBlock({ project, expansion, selected, onSelect, onChanged }: Blo
   );
 }
 
-type PlanRowProps = { plan: PlanView; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"]; onChanged: () => void };
+type PlanRowProps = {
+  plan: PlanView; activeCards: boolean; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"]; onChanged: () => void;
+};
 
-function PlanRow({ plan, expansion, selected, onSelect, onChanged }: PlanRowProps) {
+function PlanRow({ plan, activeCards, expansion, selected, onSelect, onChanged }: PlanRowProps) {
   const key = `plan:${plan.project}/${plan.number}`;
   const expanded = expansion.isExpanded(key, () => startsExpanded(plan));
+  const items = planCards(plan, activeCards);
+  const revised = (plan.revisions?.length ?? 1) > 1; // the SPEC/PLAN cards show their revision `r<r>`
   return (
     <>
       <div className="row-head plan-head" role="rowheader" data-project={plan.project} data-plan={plan.number} data-expanded={expanded}>
@@ -153,19 +174,26 @@ function PlanRow({ plan, expansion, selected, onSelect, onChanged }: PlanRowProp
         </div>
       </div>
       {expanded ? COLUMNS.map(([column]) => {
-        const cards = plan.items.filter((item) => item.column === column);
+        const cards = items.filter((item) => item.column === column);
         return (
           <Cell key={column} column={column} count={cards.length}>
-            {cards.map((item) => (
-              <CardTile
-                key={item.id} item={item}
-                selected={selected?.project === plan.project && selected.plan === plan.number && selected.card === item.id}
-                onClick={() => onSelect({ project: plan.project, plan: plan.number, card: item.id }, item.link)}
-              />
-            ))}
+            {cards.map((item) => {
+              const revision = revised && item.kind !== "card" ? item.revision ?? undefined : undefined;
+              const isSelected = selected?.project === plan.project && selected.plan === plan.number && selected.card === item.id
+                && (item.kind === "card" || (selected.revision ?? plan.revision) === (item.revision ?? plan.revision));
+              return (
+                <CardTile
+                  key={`${item.id}-${item.revision ?? ""}`} item={item} revision={revision} selected={isSelected}
+                  onClick={() => onSelect(
+                    { project: plan.project, plan: plan.number, card: item.id, ...(revision ? { revision } : {}) },
+                    revision ? `${item.link}&revision=${revision}` : item.link,
+                  )}
+                />
+              );
+            })}
           </Cell>
         );
-      }) : <Counts items={plan.items} />}
+      }) : <Counts items={items} />}
     </>
   );
 }
@@ -175,6 +203,7 @@ function PlanRow({ plan, expansion, selected, onSelect, onChanged }: PlanRowProp
 function PullRequest({ plan, url, onChanged }: { plan: PlanView; url: string; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fixing, setFixing] = useState(false);
   const state = plan.pr_state ?? "open";
   const merge = async () => {
     setBusy(true);
@@ -198,7 +227,13 @@ function PullRequest({ plan, url, onChanged }: { plan: PlanView; url: string; on
             {busy ? "Merging..." : "Merge"}
           </button>
         )}
+        {state === "open" && plan.propose_fix && plan.pr_refusal && (
+          <button type="button" className="btn sm" disabled={busy} onClick={() => setFixing(true)}>Propose fix</button>
+        )}
       </div>
+      {fixing && plan.pr_refusal && (
+        <ProposeFixForm plan={plan} feedback={plan.pr_refusal.feedback} onClose={() => setFixing(false)} onCreated={onChanged} />
+      )}
       {state === "open" && plan.merge_blocked && <div className="muted">{plan.merge_blocked}</div>}
       {state === "open" && plan.pr_refusal && !busy && (
         <div className="reason" data-refusal={plan.pr_refusal.kind} title={plan.pr_refusal.feedback}>Merge refused: {plan.pr_refusal.reason}</div>
@@ -268,7 +303,7 @@ function Toggle({ expanded, label, onClick }: { expanded: boolean; label: string
   );
 }
 
-function CardTile({ item, selected, onClick }: { item: Item; selected: boolean; onClick: () => void }) {
+function CardTile({ item, revision, selected, onClick }: { item: Item; revision?: number; selected: boolean; onClick: () => void }) {
   const status = item.status ? STATUS[item.status] : null;
   const classes = ["card", item.kind, item.highlight && "highlight", selected && "selected"].filter(Boolean).join(" ");
   return (
@@ -281,6 +316,7 @@ function CardTile({ item, selected, onClick }: { item: Item; selected: boolean; 
     >
       <div className="card-top">
         <span className="card-id">{item.id}</span>
+        {revision && <span className="badge revision" data-revision={revision}>r{revision}</span>}
         {status && (
           <span className={`status ${item.status}`} title={status[1]} aria-label={status[1]}>
             {status[0]} {status[1]}
