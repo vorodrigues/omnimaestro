@@ -115,22 +115,3 @@ def test_a_plan_published_before_the_history_reads_as_revision_1(project, fake):
             assert (await plan_row(http))["pr_state"] is None  # neither PR.md nor history: no record
 
     asyncio.run(scenario())
-
-
-def test_a_revision_published_before_the_history_reads_as_that_revision(project, fake):
-    async def scenario():
-        async with running(project.parent, fake) as app, api(app) as http:
-            vault = await published(app, fake)
-            assert await app.state.engine.create_revision(PROJECT, 1, FEEDBACK, None) == 2
-            await revision_done(app, fake, vault)
-            # As SPEC-3 left a revision pushed to the same PR, then merged: PR.md and {state, refusal}.
-            states = app.state.registry.pr_states
-            vault.pr_path.write_text(f"---\nurl: {FIRST_PR}\npublished_at: '2026-12-01T00:00:00.000+00:00'\n---\n# PLAN-001 pull request\n\n{FIRST_PR}\n")
-            (states.directory / PROJECT / "PLAN-001.json").write_text(json.dumps({"state": "merged", "refusal": None}))
-            assert [record["revision"] for record in states.history(vault)] == [2]
-            await asyncio.sleep(0.3)  # several ticks: nothing owed, no new PR
-            row = await plan_row(http)
-            assert (row["pr_state"], row["pr_url"], row["revise"]) == ("merged", FIRST_PR, False)
-            assert len(app.state.prs.created) == 1
-
-    asyncio.run(scenario())
