@@ -14,7 +14,7 @@ from typing import Protocol
 
 from omnimaestro.projects import Project
 from omnimaestro.vault import _LOCK as VAULT_LOCK
-from omnimaestro.vault import VAULT_DIR, PlanVault, default_branch
+from omnimaestro.vault import PLAN_DIR_RE, VAULT_DIR, PlanVault, default_branch
 
 FALLBACK_IDENTITY = {"user.name": "Omnimaestro", "user.email": "omnimaestro@localhost"}
 CARD_ID_RE = re.compile(r"^CARD-(\d{2})$")
@@ -136,14 +136,22 @@ class ProjectGit:
         return worktrees
 
     def _branch_exists(self, branch: str) -> bool:
-        return _run(self.project_dir, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+        return self._ref_exists(f"refs/heads/{branch}")
+
+    def _ref_exists(self, ref: str) -> bool:
+        return _run(self.project_dir, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0
 
     def _rev(self, ref: str) -> str:
         return _run(self.project_dir, "rev-parse", ref).stdout.strip()
 
     def create_plan_worktree(self, number: int) -> Path:
-        """Branch `omnimaestro/plan-<nnn>` from the default branch, checked out in the Plan worktree (idempotent)."""
+        """Branch `omnimaestro/plan-<nnn>` from the updated `origin/<default>` (else the local default branch), checked out in the Plan worktree (idempotent)."""
         path, branch = self.plan_worktree(number), plan_branch(number)
+        base = default_branch(self.project_dir)
+        if not self._branch_exists(branch):
+            # Updates only `origin/<base>`: the local default branch and the main checkout are never touched. Offline, the
+            # last known `origin/<base>` is used.
+            _run(self.project_dir, "fetch", "--quiet", "origin", base, check=False)
         with _LOCK:
             if path.resolve() in self._registered_worktrees():
                 return path
@@ -151,8 +159,7 @@ class ProjectGit:
             if self._branch_exists(branch):
                 _run(self.project_dir, "worktree", "add", str(path), branch)
             else:
-                base = default_branch(self.project_dir)
-                start = base if self._branch_exists(base) else f"origin/{base}"
+                start = f"origin/{base}" if self._ref_exists(f"refs/remotes/origin/{base}") else base
                 _run(self.project_dir, "worktree", "add", "--no-track", "-b", branch, str(path), start)
             return path
 
@@ -207,7 +214,7 @@ class ProjectGit:
         worktree, card, plan = self.plan_worktree(number), card_branch(number, card_id), plan_branch(number)
         with _LOCK:
             base = _run(worktree, "merge-base", "HEAD", card).stdout.strip()
-            if _run(worktree, "diff", "--name-only", base, card, "--", VAULT_DIR).stdout.strip():
+            if self._foreign_vault_changes(worktree, number, base, card):
                 raise GitError(f"{card} changes {VAULT_DIR}/; card branches must never touch the vault")
             probe = _run(worktree, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "HEAD", card, check=False)
             if probe.returncode == 1:
@@ -222,6 +229,24 @@ class ProjectGit:
                 _run(worktree, "merge", "--abort", check=False)
                 raise GitError(f"merging {card} into {plan} failed: {(merge.stderr or merge.stdout).strip()}")
             return MergeResult(True, commit=_run(worktree, "rev-parse", "HEAD").stdout.strip())
+
+    def _foreign_vault_changes(self, worktree: Path, number: int, base: str, card: str) -> bool:
+        """`card` changes the Plan's own vault directory, or the vault with content not identical to `origin/<default>`."""
+        changed = _run(worktree, "diff", "--no-renames", "--name-only", "-z", base, card, "--", VAULT_DIR).stdout.split("\0")
+        changed = [name for name in changed if name]
+        if not changed:
+            return False
+        own = f"{VAULT_DIR}/plans/"
+        for name in changed:
+            parts = name.removeprefix(own).split("/", 1) if name.startswith(own) else []
+            match = PLAN_DIR_RE.match(parts[0]) if len(parts) == 2 else None
+            if match and int(match.group(1)) == number:
+                return True
+        upstream = f"refs/remotes/origin/{default_branch(self.project_dir)}"
+        if not self._ref_exists(upstream):
+            return True
+        # `--literal-pathspecs`: the changed names are paths, never globs.
+        return bool(_run(worktree, "--literal-pathspecs", "diff", "--no-renames", "--name-only", card, upstream, "--", *changed).stdout.strip())
 
     def publish_plan(self, number: int, title: str, body: str) -> str:
         """Push the Plan branch to `origin` and open its PR against the default branch, unless one is open. Returns the PR URL."""

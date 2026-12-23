@@ -17,6 +17,7 @@ from omnimaestro.vault import LogEntry, PlanVault
 from plan_samples import VALID_PLAN
 
 PLAN_VAULT = ".omnimaestro/plans/PLAN-001-demo"
+IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@localhost")
 
 
 def out(repo: Path, *args: str) -> str:
@@ -117,6 +118,38 @@ def test_plan_worktree_is_outside_the_checkout_and_starts_from_the_default_branc
     assert (path / "code.txt").is_file() and (path / ".omnimaestro" / "guidelines").is_dir()
     assert pgit.create_plan_worktree(1) == path  # idempotent
     assert [p.name for p in discover_projects(root)] == ["with-remote"]
+
+
+def push_from_clone(project: Path, clone: Path, path: str, text: str) -> str:
+    """Commit `path` on `main` in a separate clone of `project`'s origin and push it: `origin` moves ahead of the Project."""
+    if not clone.exists():
+        out(project, "clone", "-q", out(project, "remote", "get-url", "origin"), str(clone))
+    (clone / path).parent.mkdir(parents=True, exist_ok=True)
+    (clone / path).write_text(text)
+    commit_all(clone, f"add {path}")
+    out(clone, "push", "-q", "origin", "main")
+    return out(clone, "rev-parse", "HEAD")
+
+
+def test_plan_branch_starts_from_the_updated_origin_without_touching_the_local_default_branch(project, pgit, tmp_path):
+    ahead = push_from_clone(project, tmp_path / "clone", "remote-only.txt", "only on origin\n")
+    main, head, status = out(project, "rev-parse", "main"), out(project, "rev-parse", "HEAD"), out(project, "status", "--porcelain")
+
+    path = pgit.create_plan_worktree(1)
+
+    assert out(path, "rev-parse", "HEAD") == ahead and (path / "remote-only.txt").is_file()
+    assert (out(project, "rev-parse", "main"), out(project, "rev-parse", "HEAD"), out(project, "status", "--porcelain")) == (main, head, status)
+    assert not (project / "remote-only.txt").exists()
+
+
+def test_offline_plan_branch_starts_from_the_last_known_origin_or_else_the_local_default_branch(project, pgit, tmp_path):
+    card_commit(project, "local-only.txt", "not pushed\n")  # the local default branch differs from origin/main
+    known = out(project, "rev-parse", "origin/main")
+    out(project, "remote", "set-url", "origin", str(tmp_path / "unreachable.git"))
+
+    assert out(pgit.create_plan_worktree(1), "rev-parse", "HEAD") == known
+    out(project, "update-ref", "-d", "refs/remotes/origin/main")
+    assert out(pgit.create_plan_worktree(2), "rev-parse", "HEAD") == out(project, "rev-parse", "main")
 
 
 # --- Card worktree ------------------------------------------------------------------
@@ -227,6 +260,26 @@ def test_card_branch_that_changes_the_vault_is_refused(pgit, plan):
 
     with pytest.raises(GitError, match="must never touch the vault"):
         pgit.merge_card(1, "CARD-01")
+
+
+def test_card_bringing_origin_vault_of_another_plan_is_merged_but_never_one_touching_its_own_plan(project, pgit, plan, tmp_path):
+    approve(plan, pgit)
+    clone = tmp_path / "clone"
+    push_from_clone(project, clone, ".omnimaestro/plans/PLAN-002-other/SPEC.md", "# other Plan\n")
+    out(project, "fetch", "-q", "origin")
+    card = pgit.create_card_worktree(1, "CARD-01")
+    out(card, *IDENTITY, "merge", "-q", "--no-edit", "origin/main")
+
+    assert pgit.merge_card(1, "CARD-01").merged
+    assert out(pgit.plan_worktree(1), "show", "HEAD:.omnimaestro/plans/PLAN-002-other/SPEC.md") == "# other Plan"
+
+    push_from_clone(project, clone, f"{PLAN_VAULT}/x.md", "own Plan, even from origin\n")
+    out(project, "fetch", "-q", "origin")
+    card = pgit.create_card_worktree(1, "CARD-02")
+    out(card, *IDENTITY, "merge", "-q", "--no-edit", "origin/main")
+
+    with pytest.raises(GitError, match="must never touch the vault"):
+        pgit.merge_card(1, "CARD-02")
 
 
 # --- Vault commits --------------------------------------------------------------------
