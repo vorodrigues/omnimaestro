@@ -35,18 +35,18 @@ export type PlanView = {
   id: string; // PLAN-nnn
   title: string | null;
   stage: string;
-  pull_request: string | null;
-  pr_state: PrState | null; // null until the PR is opened
-  pr_refusal: MergeRefusal | null; // the last refused Merge, kept until the next one
-  merge_blocked: string | null; // why Merge is unavailable for an open PR
-  propose_fix: boolean; // Propose fix available: a refusal recorded, the PR open, no revision in progress
+  pr_url: string | null; // the PR of the latest record
+  pr_state: PrState | null; // null until the PR is opened; `open` while a revision is in progress
+  pr_refusal: MergeRefusal | null; // the last refused Merge, while `refused`
+  merge_blocked: string | null; // why Merge (and the revision action, when shown) is unavailable
+  revise: boolean; // Merge and the revision action shown: open or refused, no revision in progress
   revision: number; // the latest revision
   revisions: { revision: number; spec: Item; plan: Item | null }[]; // oldest first
   active: boolean;
   items: Item[];
 };
 
-export type PrState = "open" | "merged" | "closed";
+export type PrState = "open" | "refused" | "merged" | "closed";
 
 export type MergeRefusal = {
   reason: string;
@@ -118,8 +118,12 @@ export const createProject = (name: string, remote: string, mode: "create" | "cl
 export const mergePlan = (project: string, number: number) =>
   post<{ state: PrState; refusal: MergeRefusal | null }>(`/api/projects/${encodeURIComponent(project)}/plans/${number}/merge`, {});
 
-export const proposeFix = (project: string, number: number, feedback: string, instructions: string) =>
-  post<{ revision: number }>(`/api/projects/${encodeURIComponent(project)}/plans/${number}/propose-fix`, { feedback, instructions });
+// The revision modal's PR feedback: the last refusal's, then the PR's current comments; `comments_error` when GitHub could not be read.
+export const fetchPrFeedback = (project: string, number: number) =>
+  request<{ feedback: string; comments_error: string | null }>(`/api/projects/${encodeURIComponent(project)}/plans/${number}/pr-feedback`);
+
+export const revisePlan = (project: string, number: number, feedback: string, instructions: string) =>
+  post<{ revision: number }>(`/api/projects/${encodeURIComponent(project)}/plans/${number}/revise`, { feedback, instructions });
 
 export const createPlan = (project: string, title: string, description: string) =>
   post<PlanView>(`/api/projects/${encodeURIComponent(project)}/plans`, { title, description });

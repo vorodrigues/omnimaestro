@@ -174,6 +174,14 @@ def merge_feedback(reason: str, message: str, checks: list[dict], comments: list
     return "\n".join(lines) + "\n"
 
 
+def pull_request_comments(pr: dict) -> list[dict]:
+    """The comments and reviews of a `gh pr view` answer with a text: {author, body}."""
+    return [
+        {"author": (item.get("author") or {}).get("login") or "unknown", "body": item["body"].strip()}
+        for item in [*(pr.get("comments") or []), *(pr.get("reviews") or [])] if (item.get("body") or "").strip()
+    ]
+
+
 class ProjectGit:
     """Git operations of one Project. Worktrees live in `<worktrees_root>/<project>/plan-<nnn>[-card-<kk>]`."""
 
@@ -324,6 +332,10 @@ class ProjectGit:
         """`open`, `merged` or `closed`, as GitHub shows the PR now."""
         return self.prs.view(self.plan_worktree(number), url)["state"].lower()
 
+    def pull_request_comments(self, number: int, url: str) -> list[dict]:
+        """The PR's current comments and reviews ({author, body}), as GitHub shows them now."""
+        return pull_request_comments(self.prs.view(self.plan_worktree(number), url))
+
     def push_plan(self, number: int) -> None:
         _run(self.plan_worktree(number), "push", "--set-upstream", "origin", plan_branch(number))
 
@@ -360,10 +372,7 @@ class ProjectGit:
              "log": "\n".join(log.splitlines()[-LOG_LINES:]) if (log := self.prs.failed_log(worktree, check.get("link") or "")) else None}
             for check in failed
         ]
-        comments = [
-            {"author": (item.get("author") or {}).get("login") or "unknown", "body": item["body"].strip()}
-            for item in [*(pr.get("comments") or []), *(pr.get("reviews") or [])] if (item.get("body") or "").strip()
-        ]
+        comments = pull_request_comments(pr)
         refusal = {
             "reason": MERGE_REFUSALS[reason], "kind": reason, "message": message, "checks": failed, "comments": comments,
             "feedback": merge_feedback(MERGE_REFUSALS[reason], message, failed, comments),

@@ -130,9 +130,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .dark .badge.blocked { background: color-mix(in oklab, var(--destructive) 20%, transparent); }
 .badge.waiting { background: var(--sidebar-active); color: var(--sidebar-active-foreground); }
 .badge.alert, .badge.review { background: color-mix(in oklab, var(--warning) 14%, transparent); color: var(--warning); }
-.badge.pr-open { background: color-mix(in oklab, var(--info) 12%, transparent); color: var(--info); }
-.badge.pr-merged { background: color-mix(in oklab, var(--success) 14%, transparent); color: var(--success); }
-.badge.pr-closed { background: color-mix(in oklab, var(--destructive) 10%, transparent); color: var(--destructive); }
+.badge.pr-refused { background: color-mix(in oklab, var(--destructive) 10%, transparent); color: var(--destructive); }
+.dark .badge.pr-refused { background: color-mix(in oklab, var(--destructive) 20%, transparent); }
 
 /* Layout */
 .topbar { display: flex; align-items: center; gap: 24px; padding: 10px 24px; border-bottom: 1px solid var(--border); background: var(--sidebar); flex-wrap: wrap; }
@@ -158,7 +157,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
    every block on the same column template so the columns line up; the board scrolls inside `.board-wrap`, under the sticky
    stage header and beside the sticky first column. */
 .board-wrap { flex: 1; min-height: 0; overflow: auto; margin: 16px 24px 0; padding-bottom: 24px; }
-.board { --board-columns: 200px repeat(6, minmax(170px, 1fr)); display: flex; flex-direction: column; gap: 12px; min-width: 1220px; }
+.board { --board-columns: 216px repeat(6, minmax(170px, 1fr)); display: flex; flex-direction: column; gap: 12px; min-width: 1236px; }
 .board-head, .project-block {
   display: grid; grid-template-columns: var(--board-columns); overflow: clip; border-radius: var(--radius-xl);
   background: var(--card); box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent), var(--shadow-card);
@@ -174,11 +173,22 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .project-fill { grid-column: 2 / -1; }
 .project-name { font-weight: 600; }
 .plan-head { border-top: 1px solid var(--border); }
+.plan-head .row-text { flex: 1; }
+.plan-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .plan-id { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 500; }
+a.plan-id { display: inline-flex; align-items: center; gap: 3px; text-decoration: none; }
+a.plan-id:hover { text-decoration: underline; }
 .plan-title { color: var(--muted-foreground); }
-.pull-request { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
-.pull-request .reason { margin-top: 0; }
+/* Merge and the revision action; `Req. changes` where `Request changes` does not fit beside Merge. */
+.plan-actions { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; container-type: inline-size; }
+.plan-actions .reason { margin-top: 0; }
+.plan-actions .btn:disabled { pointer-events: auto; cursor: not-allowed; } /* their tooltip says why */
 .pr-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.label-short { display: none; }
+@container (max-width: 192px) {
+  .label-long { display: none; }
+  .label-short { display: inline; }
+}
 .cell {
   position: relative; box-sizing: border-box; padding: 8px; border-top: 1px solid var(--border); border-left: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 8px; min-height: 48px;
@@ -229,6 +239,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .create-form .modes { display: flex; flex-direction: column; gap: 6px; }
 .create-form .actions { display: flex; gap: 8px; }
 .form-error { color: var(--destructive); margin: 0; }
+.form-warning { color: var(--warning); margin: 0; font-size: var(--text-sm); }
 
 .hidden-projects { margin-top: 16px; padding: 12px; border-radius: var(--radius-xl); background: var(--card); border: 1px dashed var(--border); }
 .hidden-projects h2 { font-size: var(--text-sm); font-weight: 500; margin: 0 0 6px; color: var(--muted-foreground); }
@@ -247,6 +258,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .dark .btn.destructive { background: color-mix(in oklab, var(--destructive) 20%, transparent); border-color: transparent; }
 .dark .btn.destructive:hover { background: color-mix(in oklab, var(--destructive) 30%, transparent); }
 .btn.destructive:focus-visible { border-color: color-mix(in oklab, var(--destructive) 40%, transparent); box-shadow: 0 0 0 3px color-mix(in oklab, var(--destructive) 20%, transparent); }
+.btn.danger-outline { border-color: var(--destructive); color: var(--destructive); }
+.btn.danger-outline:focus-visible { box-shadow: 0 0 0 3px color-mix(in oklab, var(--destructive) 20%, transparent); }
 .btn.sm { height: 28px; padding: 0 10px; border-radius: var(--radius-md); }
 .btn.icon { width: 36px; height: 36px; padding: 0; font-size: 16px; }
 

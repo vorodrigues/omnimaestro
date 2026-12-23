@@ -79,8 +79,8 @@ class Rejection(BaseModel):
     revision: int | None = None  # the revision the user rejects (default: the latest)
 
 
-class ProposeFix(BaseModel):
-    feedback: str = ""  # the PR feedback, prefilled from the last refusal and editable
+class Revise(BaseModel):
+    feedback: str = ""  # the PR feedback, prefilled from GET …/pr-feedback and editable
     instructions: str = ""
 
 
@@ -194,10 +194,10 @@ def plan_view(state, project: str, path: Path, cutoff: datetime, errors: dict[st
 
 def _pull_request_state(state, project: str, vault: PlanVault, in_progress: bool) -> dict:
     """From the latest PR record (SPEC-3-1 "Estado do PR"): `pr_state` (null until published; `open`, `refused`,
-    `merged`, `closed`; `open` while a revision r >= 2 is in progress), `pr_url` (also `pull_request`), `pr_refusal`
-    (the last merge refusal while `refused`: reason, kind, message, checks, comments, feedback, refused_at),
-    `merge_blocked` (why Merge is unavailable for an open or refused PR, else null), `revise` (the revision action is
-    available: open or refused, no revision in progress) and `propose_fix` (`revise` while `refused`)."""
+    `merged`, `closed`; `open` while a revision r >= 2 is in progress), `pr_url`, `pr_refusal` (the last merge refusal
+    while `refused`: reason, kind, message, checks, comments, feedback, refused_at), `merge_blocked` (why Merge, and
+    while `revise` the revision action too, is unavailable for an open or refused PR, else null) and `revise` (Merge and
+    the revision action are shown: open or refused, no revision in progress)."""
     pr = pull_request_view(state.registry.pr_states.history(vault), vault.revision)
     in_progress, blocked = in_progress or not pr["current"], None
     if pr["state"] in ("open", "refused"):
@@ -207,9 +207,20 @@ def _pull_request_state(state, project: str, vault: PlanVault, in_progress: bool
             blocked = UNPUSHED
     revise = pr["state"] in ("open", "refused") and not in_progress
     return {
-        "pull_request": pr["url"], "pr_url": pr["url"], "pr_state": pr["state"], "pr_refusal": pr["refusal"], "merge_blocked": blocked,
-        "revise": revise, "propose_fix": revise and pr["state"] == "refused",
+        "pr_url": pr["url"], "pr_state": pr["state"], "pr_refusal": pr["refusal"], "merge_blocked": blocked, "revise": revise,
     }
+
+
+def pr_feedback(refusal: dict | None, comments: list[dict] | None) -> str:
+    """What the revision modal starts from (SPEC-3-1 "Ação de revision"): the last refusal's feedback, then the PR's
+    current comments and reviews."""
+    parts = [refusal["feedback"].rstrip("\n")] if refusal else []
+    if comments:
+        parts.append("\n".join(["Current comments and reviews:", *(f"- {c['author']}: {c['body']}" for c in comments)]))
+    return "\n\n".join(parts) + "\n" if parts else ""
+
+
+COMMENTS_UNAVAILABLE = "The pull request comments could not be loaded"
 
 
 def _plan_number(text: str | None) -> int | None:
@@ -274,6 +285,21 @@ def _engine(state):
 def _project(state, name: str) -> None:
     if name not in state.registry.projects:
         raise HTTPException(404, f"Unknown Project {name!r}")
+
+
+def _revisable(state, project: str, number: int) -> dict:
+    """The Plan's PR, when the PR is open or refused and no revision is in progress (409 otherwise)."""
+    _project(state, project)
+    try:
+        vault = state.registry.plan_vault(project, number)
+    except VaultError as error:
+        raise HTTPException(404, str(error)) from None
+    pr = pull_request_view(state.registry.pr_states.history(vault), vault.revision)
+    if pr["state"] not in ("open", "refused"):
+        raise HTTPException(409, f"{project} PLAN-{number:03d}: its pull request is {pr['state'] or 'not open yet'}; no revision can be created")
+    if not pr["current"]:
+        raise HTTPException(409, f"{project} PLAN-{number:03d}: a revision is in progress")
+    return pr
 
 
 def _card_id(card: str) -> str:
@@ -413,18 +439,24 @@ def api_router() -> APIRouter:
         state.events.publish(Event("plan_rejecting", project, number))
         return {"project": project, "number": number, "rejecting": True}
 
-    @router.post("/projects/{project}/plans/{number}/propose-fix", status_code=201)
-    async def post_propose_fix(request: Request, project: str, number: int, body: ProposeFix) -> dict:
-        """Create revision r = latest + 1 from the last merge refusal: needs the feedback or the instructions, a refusal
-        recorded, the PR open and no revision in progress (409 otherwise)."""
+    @router.get("/projects/{project}/plans/{number}/pr-feedback")
+    async def get_pr_feedback(request: Request, project: str, number: int) -> dict:
+        """The revision modal's PR feedback: the last refusal's, then the PR's current comments and reviews (from GitHub
+        now). When GitHub cannot be read, the refusal's only and `comments_error`."""
         state = request.app.state
-        _project(state, project)
+        pr = _revisable(state, project, number)
         try:
-            vault = state.registry.plan_vault(project, number)
-        except VaultError as error:
-            raise HTTPException(404, str(error)) from None
-        if pull_request_view(state.registry.pr_states.history(vault), vault.revision)["state"] != "refused":
-            raise HTTPException(409, f"{project} PLAN-{number:03d} has no merge refusal to fix")
+            comments, error = await asyncio.to_thread(state.registry.gits[project].pull_request_comments, number, pr["url"]), None
+        except (GitError, ValueError) as failure:
+            comments, error = None, f"{COMMENTS_UNAVAILABLE}: {failure}"
+        return {"project": project, "number": number, "feedback": pr_feedback(pr["refusal"], comments), "comments_error": error}
+
+    @router.post("/projects/{project}/plans/{number}/revise", status_code=201)
+    async def post_revise(request: Request, project: str, number: int, body: Revise) -> dict:
+        """Create revision r = latest + 1: needs the feedback or the instructions, the PR open or refused, no revision in
+        progress and nothing left to push (409 otherwise)."""
+        state = request.app.state
+        _revisable(state, project, number)
         revision = await _act(_engine(state).create_revision(project, number, body.feedback, body.instructions))
         return {"project": project, "number": number, "revision": revision}
 

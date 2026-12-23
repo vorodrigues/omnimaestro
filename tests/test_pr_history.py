@@ -56,7 +56,7 @@ def test_a_revision_in_progress_shows_open_without_actions_and_its_publication_o
             assert await app.state.engine.create_revision(PROJECT, 1, FEEDBACK, None) == 2
             row = await plan_row(http)
             assert (row["pr_state"], row["pr_url"], row["pr_refusal"]) == ("open", FIRST_PR, None)
-            assert (row["revise"], row["propose_fix"], row["merge_blocked"]) == (False, False, "A revision is in progress")
+            assert (row["revise"], row["merge_blocked"]) == (False, "A revision is in progress")
 
             await revision_done(app, fake, vault)
             await asyncio.sleep(0.3)  # several ticks: never a second record nor PR

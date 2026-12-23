@@ -1,6 +1,6 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { attempt, type Board as BoardData, type Column, type DocStatus, type Filters, type Item, mergePlan, type PlanView, type ProjectRow } from "./api";
-import { PlanForm, ProposeFixForm, ProjectForm } from "./Forms";
+import { PlanForm, ProjectForm, RevisionForm } from "./Forms";
 
 export type Selection = { project: string; plan: number; card: string; revision?: number }; // revision: of a SPEC/PLAN
 
@@ -168,9 +168,9 @@ function PlanRow({ plan, activeCards, expansion, selected, onSelect, onChanged }
       <div className="row-head plan-head" role="rowheader" data-project={plan.project} data-plan={plan.number} data-expanded={expanded}>
         <Toggle expanded={expanded} label={plan.id} onClick={() => expansion.choose(key, !expanded)} />
         <div className="row-text">
-          <span className="plan-id">{plan.id}</span>
+          <PlanName plan={plan} />
           <span className="plan-title">{plan.title}</span>
-          {plan.pull_request && <PullRequest plan={plan} url={plan.pull_request} onChanged={onChanged} />}
+          {expanded && plan.revise && <PlanActions plan={plan} onChanged={onChanged} />}
           {!expanded && <Highlights items={plan.items} />}
         </div>
       </div>
@@ -199,13 +199,49 @@ function PlanRow({ plan, activeCards, expansion, selected, onSelect, onChanged }
   );
 }
 
-// The PR link, its state and Merge (SPEC-3, Ação `Merge`): synchronous, so the button shows the progress until GitHub's
-// answer; a refusal's reason stays under it (the full feedback in its tooltip) until the next Merge.
-function PullRequest({ plan, url, onChanged }: { plan: PlanView; url: string; onChanged: () => void }) {
+// `PLAN-<nnn>`, the link of its PR in a new tab once published, and the PR state's tag beside it (SPEC-3-1 "Linha do
+// Plan"): `refused` in red, the last refusal's reason in its tooltip.
+function PlanName({ plan }: { plan: PlanView }) {
+  const state = plan.pr_state;
+  const reason = state === "refused" ? plan.pr_refusal?.reason : undefined;
+  return (
+    <div className="plan-name">
+      {plan.pr_url ? (
+        <a className="plan-id" href={plan.pr_url} target="_blank" rel="noreferrer" title="Open the pull request in a new tab">
+          {plan.id}
+          <ExternalLink />
+        </a>
+      ) : (
+        <span className="plan-id">{plan.id}</span>
+      )}
+      {state && (
+        <span className={`badge pr-${state}`} data-pr-state={state} title={reason} aria-label={reason ? `${state}: ${reason}` : undefined}>{state}</span>
+      )}
+    </div>
+  );
+}
+
+function ExternalLink() {
+  return (
+    <svg className="external" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M15 3h6v6" />
+      <path d="M10 14 21 3" />
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    </svg>
+  );
+}
+
+// `Merge` and the revision action of an open or refused PR (SPEC-3 Ação `Merge`, SPEC-3-1 "Ação de revision"), only in the
+// expanded row and never while a revision is in progress. Merge is synchronous: its button shows the progress until
+// GitHub's answer. Why both are disabled goes to their tooltip and accessible label; a failed call stays as text until
+// the next action.
+function PlanActions({ plan, onChanged }: { plan: PlanView; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fixing, setFixing] = useState(false);
-  const state = plan.pr_state ?? "open";
+  const [revising, setRevising] = useState(false);
+  const blocked = plan.merge_blocked;
+  const refusal = plan.pr_state === "refused" ? plan.pr_refusal : null;
+  const revision = refusal ? "Fix issues" : "Request changes";
   const merge = async () => {
     setBusy(true);
     setError(null);
@@ -218,27 +254,28 @@ function PullRequest({ plan, url, onChanged }: { plan: PlanView; url: string; on
       setBusy(false);
     }
   };
+  const revisionTip = blocked ?? refusal?.reason;
   return (
-    <div className="pull-request" data-pr-state={state}>
+    <div className="plan-actions">
       <div className="pr-line">
-        <a href={url} target="_blank" rel="noreferrer">Pull request</a>
-        <span className={`badge pr-${state}`} data-pr-state={state}>{state}</span>
-        {state === "open" && (
-          <button type="button" className="btn sm" disabled={busy || plan.merge_blocked !== null} aria-busy={busy} onClick={merge}>
-            {busy ? "Merging..." : "Merge"}
-          </button>
-        )}
-        {state === "open" && plan.propose_fix && plan.pr_refusal && (
-          <button type="button" className="btn sm" disabled={busy} onClick={() => setFixing(true)}>Propose fix</button>
-        )}
+        <button
+          type="button" className="btn sm" disabled={busy || blocked !== null} aria-busy={busy}
+          title={blocked ?? undefined} aria-label={blocked ? `Merge: ${blocked}` : undefined} onClick={merge}
+        >
+          {busy ? "Merging..." : "Merge"}
+        </button>
+        <button
+          type="button" className={refusal ? "btn sm danger-outline" : "btn sm"} disabled={busy || blocked !== null}
+          title={revisionTip} aria-label={revisionTip ? `${revision}: ${revisionTip}` : revision}
+          onClick={() => {
+            setError(null);
+            setRevising(true);
+          }}
+        >
+          {refusal ? revision : <><span className="label-long">Request changes</span><span className="label-short">Req. changes</span></>}
+        </button>
       </div>
-      {fixing && plan.pr_refusal && (
-        <ProposeFixForm plan={plan} feedback={plan.pr_refusal.feedback} onClose={() => setFixing(false)} onCreated={onChanged} />
-      )}
-      {state === "open" && plan.merge_blocked && <div className="muted">{plan.merge_blocked}</div>}
-      {state === "open" && plan.pr_refusal && !busy && (
-        <div className="reason" data-refusal={plan.pr_refusal.kind} title={plan.pr_refusal.feedback}>Merge refused: {plan.pr_refusal.reason}</div>
-      )}
+      {revising && <RevisionForm plan={plan} title={revision} onClose={() => setRevising(false)} onCreated={onChanged} />}
       {error && <div className="reason" role="alert">{error}</div>}
     </div>
   );
