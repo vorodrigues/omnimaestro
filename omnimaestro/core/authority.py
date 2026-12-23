@@ -40,10 +40,15 @@ result), card_submitted (summary, iteration); card_dispatched; card_retried (ins
 card_reviewing (divergences); card_evaluated (verdict, divergences); card_rejected (iteration); card_merge_conflict
 (iteration, conflicts); card_done (commit); card_reprompted (role, attempt); card_blocked (reason); session_interrupted;
 session_orphaned (reason); plan_published (url); plan_publish_failed (error); message_resent (attempt); spec_alerted
-(reason); pull_request_merged, pull_request_closed; pull_request_refused (reason).
+(reason); pull_request_merged, pull_request_closed; pull_request_refused (reason); revision_created (revision).
 
 `Merge` (SPEC-3): the user merges a published Plan's PR, synchronously; its state (`open`, `merged`, `closed`) and last
 refusal live in `registry.pr_states`, outside the vault. A merged Plan is never pushed nor committed again.
+
+Revisions (SPEC-3 "Revisions"): `create_revision` adds revision r = latest + 1 to a Plan whose cards are all Done. The
+labels SPEC and PLAN always name the latest revision's documents (the vault resolves them), so the Plan's stage is the
+latest revision's and the earlier documents are frozen; its cards continue the Plan's numbering, run as any card and
+are published by the same publish (a push to the existing PR).
 """
 
 from __future__ import annotations
@@ -61,7 +66,7 @@ from typing import Any
 from omnimaestro import agents
 from omnimaestro.agent_context import (
     answer_message, evaluator_message, generator_message, planner_message, planner_reprompt_message, rebase_message, rejection_message, reprompt_message,
-    retry_message, specifier_message,
+    retry_message, revision_specifier_message, specifier_message,
 )
 from omnimaestro.agents import OmnigentSetup
 from omnimaestro.config import Config
@@ -318,6 +323,12 @@ class Engine:
         as it is; refused while the Plan has commits not pushed yet (or owed) or another Merge of it runs."""
         return await self._command("merge", project=project, number=number)
 
+    async def create_revision(self, project: str, number: int, feedback: str | None, instructions: str | None) -> int:
+        """Start revision r = latest + 1 (SPEC `under_development`; the Plan back in Specification) and return r; its
+        specifier starts when a slot is free, briefed with the feedback and instructions. Refused without either, while
+        a revision is in progress (a card not Done, or a commit or push owed) or once the PR is merged or closed."""
+        return await self._command("create_revision", project=project, number=number, feedback=feedback, instructions=instructions)
+
     async def tool_call(self, session_id: str | None, name: str, arguments: dict) -> dict:
         """An MCP tools/call, applied by the authority; returns the MCP CallToolResult."""
         reply = asyncio.get_running_loop().create_future()
@@ -521,7 +532,7 @@ class Engine:
         vault = view.vault
         if view.stage == "planning" and view.plan is None:
             view.plan = vault.update_document(PLAN, lambda document: setattr(document, "gen", 1))
-        elif view.stage == "execution" and not (vault.cards_dir.is_dir() and any(vault.cards_dir.iterdir())):
+        elif view.stage == "execution" and not vault.cards_created():
             try:
                 cards = vault.create_cards()
                 self._publish("plan_approved", (view.project, view.number, PLAN), view.plan.session_id, cards=[card.id for card in cards])
@@ -656,7 +667,7 @@ class Engine:
         title = f"{view.project} {view.vault.id} {label}: {view.spec.title or view.vault.slug}"
         worktree = self.registry.gits[view.project].plan_worktree(view.number)
         document = view.document(label)
-        known = frozenset(filter(None, [document.session_id, document.briefed_session]))
+        known = frozenset(filter(None, [document.session_id, document.briefed_session, *self._earlier_sessions(view.vault)]))
         return StartSession((view.project, view.number, label), document.gen, agent, worktree, title, known, _epoch(view.spec.created_at))
 
     def _reconcile_card(self, view: PlanView, card: Card, observed: dict[str, Observe]) -> None:
@@ -698,6 +709,12 @@ class Engine:
         if clock[1] + (current - clock[2] if clock[2] is not None else 0.0) < timeout:
             return card
         return self._block_card(view, card.id, f"{card.column.capitalize()} exceeded its timeout of {timeout:g} seconds.")
+
+    @staticmethod
+    def _earlier_sessions(vault: PlanVault) -> list[str]:
+        """The document sessions of the revisions before the latest (labelled SPEC or PLAN too: never adopted)."""
+        documents = [d for r in vault.revisions()[:-1] for d in (vault.read_spec(r), vault.read_plan(r)) if d is not None]
+        return [s for d in documents for s in (d.session_id, d.briefed_session) if s]
 
     def _card_start_effect(self, view: PlanView, card: Card) -> StartSession:
         role = rules.role(card)
@@ -753,7 +770,7 @@ class Engine:
                 self._emit(effect)
 
     def _emit_reject(self, view: PlanView) -> None:
-        sessions = [view.spec.session_id, view.plan and view.plan.session_id]
+        sessions = [view.spec.session_id, view.plan and view.plan.session_id, *self._earlier_sessions(view.vault)]
         for card in view.vault.list_cards(strict=False):
             sessions += [card.generator_session_id, *card.evaluator_session_ids]
         effect = RejectPlan(view.key, view.vault, list(dict.fromkeys(filter(None, sessions))))
@@ -892,6 +909,21 @@ class Engine:
             raise EngineError(f"{project} {view.vault.id}: a Merge is already running")
         self._emit(effect)
         return DEFERRED
+
+    def _cmd_create_revision(self, reply, project: str, number: int, feedback: str | None, instructions: str | None):
+        if not (feedback or "").strip() and not (instructions or "").strip():
+            raise EngineError("A revision needs the PR feedback or instructions")
+        view = self._plan(project, number)
+        if view.vault.pull_request() and self._pr_state(view) != "open":
+            raise EngineError(f"{project} {view.vault.id}: its pull request is {self._pr_state(view)}; no revision can be created")
+        cards = view.vault.list_cards(strict=False)
+        if view.stage != "execution" or not cards or any(card.column != "done" for card in cards):
+            raise EngineError(f"{project} {view.vault.id}: a revision is in progress")
+        if any(effect.type in ("commit", "publish") for target in [view.spec, view.plan, *cards] if target is not None for effect in target.owed):
+            raise EngineError(UNPUSHED)
+        revision = view.vault.create_revision(feedback, instructions)
+        self._publish("revision_created", (project, number, SPEC), revision=revision)
+        return revision
 
     def _cmd_chat(self, reply, project: str, number: int, card: str, text: str):
         if not text.strip():
@@ -1074,7 +1106,9 @@ class Engine:
             return
         workspace = self.registry.gits[key[0]].plan_worktree(key[1])
         target = self.registry.projects[key[0]]
-        if key[2] == SPEC:
+        if key[2] == SPEC and view.vault.revision > 1:
+            first = revision_specifier_message(target, view.vault, workspace)
+        elif key[2] == SPEC:
             first = specifier_message(target, view.vault, workspace, view.spec.title or view.vault.slug, view.spec.description or view.spec.title or "")
         else:
             first = planner_message(target, view.vault, workspace)

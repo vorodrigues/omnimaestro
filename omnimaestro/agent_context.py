@@ -77,8 +77,8 @@ def _card_context(project: Project, plan: PlanVault, card: Card, workspace: Path
         ("Plan branch", plan_branch(plan.number)),
     ]
     sections = [
-        ("SPEC", _file("SPEC.md", plan.read_spec().body)),
-        ("PLAN Patterns", parse_plan(plan.read_plan().body).patterns),
+        ("SPEC", _file(plan.document_path("SPEC", card.revision).name, plan.read_spec(card.revision).body)),
+        ("PLAN Patterns", parse_plan(plan.read_plan(card.revision).body).patterns),
     ]
     return identifiers, sections
 
@@ -92,10 +92,55 @@ def specifier_message(project: Project, plan: PlanVault, workspace: Path, title:
 
 
 def planner_message(project: Project, plan: PlanVault, workspace: Path) -> str:
+    """For a revision r >= 2 (SPEC-3 "Agentes"): also the earlier revisions' documents and the first card number free."""
+    revision, sections = plan.revision, []
     identifiers = _plan_ids(project, plan, workspace)
-    sections = [("Approved SPEC", _file("SPEC.md", agent_view(plan.spec_path)))]
+    if revision > 1:
+        first = first_card_number(plan)
+        identifiers.append(("Revision", str(revision)))
+        sections.append(("Earlier revisions", _earlier_documents(plan)))
+        sections.append(("First card number", f"CARD-{first:02d}: number this revision's cards CARD-{first:02d}, CARD-{first + 1:02d}, ... in order. "
+                         '"Depends on:" cites only cards of this revision.'))
+    sections.insert(0, ("Approved SPEC", _file(plan.spec_path.name, agent_view(plan.spec_path))))
     start = "Write the PLAN for this SPEC and submit it with plan_submit, fixing and resubmitting until it is accepted."
+    if revision > 1:
+        start = f"Write the PLAN of revision {revision} for its SPEC (only the cards of this increment) and submit it with plan_submit, fixing and resubmitting until it is accepted."
     return _message("PLANNER", identifiers, project, sections, start)
+
+
+def first_card_number(plan: PlanVault) -> int:
+    """The number of the first card of a new revision: the highest CARD-<kk> of the Plan + 1."""
+    return max((int(card_id[5:]) for card_id in plan.card_ids()), default=0) + 1
+
+
+def _earlier_documents(plan: PlanVault) -> str:
+    """The SPEC and PLAN of every revision before the latest, as the agents see them."""
+    blocks = []
+    for revision in plan.revisions()[:-1]:
+        for kind in ("SPEC", "PLAN"):
+            path = plan.document_path(kind, revision)
+            if path.is_file():
+                blocks.append(_file(path.name, agent_view(path)))
+    return "\n\n".join(blocks)
+
+
+def revision_specifier_message(project: Project, plan: PlanVault, workspace: Path) -> str:
+    """The first message of a revision's specifier (SPEC-3 "Agentes"): the earlier SPECs and PLANs, the result of the
+    earlier cards (Done, Tasks and Success Criteria with evidence), the PR feedback and the user's instructions."""
+    revision, spec = plan.revision, plan.read_spec()
+    identifiers = _plan_ids(project, plan, workspace) + [("Revision", str(revision))]
+    cards = "\n\n".join(_file(card.name, agent_view(card)) for card in sorted(plan.cards_dir.glob("CARD-*.md"))) if plan.cards_dir.is_dir() else ""
+    sections = [
+        ("Earlier revisions", _earlier_documents(plan)),
+        ("Results of the earlier cards", cards or "(none)"),
+        ("Pull request feedback", (spec.feedback or "").strip() or "(none)"),
+        ("Additional instructions", (spec.instructions or "").strip() or "(none)"),
+    ]
+    start = (
+        f"Write the SPEC of revision {revision}: only the increment over the earlier revisions that addresses the feedback and the instructions. "
+        "Read the inputs, then converse with the user through AskUserQuestion until every agreement is closed, and only then call spec_submit."
+    )
+    return _message("SPECIFIER", identifiers, project, sections, start)
 
 
 def generator_message(project: Project, plan: PlanVault, card_id: str, workspace: Path, card: Card | None = None) -> str:

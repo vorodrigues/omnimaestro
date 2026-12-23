@@ -181,3 +181,25 @@ def test_without_an_engine_the_board_is_served_and_the_actions_are_unavailable(r
     response = http.post("/api/projects/with-remote/plans", json={"title": "T", "description": "D"})
     assert response.status_code == 503 and "engine is not running" in response.json()["detail"]
     assert http.post("/api/projects/nope/plans", json={"title": "T", "description": "D"}).status_code == 404
+
+
+def test_an_existing_plan_without_revisions_nor_card_revision_reads_as_revision_1(root):
+    from plan_samples import VALID_PLAN
+    from omnimaestro.vault import _cards_from_plan
+
+    alpha = root / "with-remote"
+    cards = _cards_from_plan(VALID_PLAN, ago(minutes=1))
+    vault = write_plan(alpha, 1, "antigo", spec(ago(minutes=1), description="Old"), Document("approved", "p", ago(minutes=1), VALID_PLAN), cards)
+    files = {p.name: p.read_text() for p in [vault.spec_path, vault.plan_path, *vault.cards_dir.iterdir()]}
+    assert not any("revision" in text for text in files.values())  # as written before revisions existed
+    http = client(root)
+
+    [row] = board(http, active_plans="false")["projects"][0]["plans"]
+    assert (row["stage"], row["title"], row["description"], row["revision"]) == ("execution", "A Plan", "Old", 1)
+    assert [(r["revision"], r["spec"]["status"], r["plan"]["status"]) for r in row["revisions"]] == [(1, "approved", "approved")]
+    assert [(i["id"], i["revision"]) for i in row["items"]] == [("SPEC", 1), ("PLAN", 1), ("CARD-01", 1), ("CARD-02", 1), ("CARD-03", 1)]
+    index = http.app.state.registry.index
+    assert [(p["revision"], p["revisions"]) for p in index.plans()] == [(1, [1])] and {c["revision"] for c in index.cards()} == {1}
+    assert (vault.revisions(), vault.spec_path.name, vault.plan_path.name, vault.cards_created()) == ([1], "SPEC.md", "PLAN.md", True)
+    vault.update_card("CARD-01", lambda c: setattr(c, "column", "executing"))  # a write keeps the file free of the field
+    assert "revision" not in vault.card_path("CARD-01").read_text()

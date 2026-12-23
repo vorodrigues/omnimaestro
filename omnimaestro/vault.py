@@ -43,6 +43,9 @@ RESULT_RE = re.compile(r"^- \*\*Result:\*\* (passed|failed)$")
 EVIDENCE_RE = re.compile(r"^- \*\*Evidence:\*\*(?: (.*))?$")
 LOG_RE = re.compile(r"^- \*\*\[(\d+)\] (Generator|Evaluator \((approved|rejected)\)|Blocked):\*\*(?: (.*))?$")
 CARD_TITLE_RE = re.compile(r"^# (CARD-\d{2}): (.*)$")
+CARD_FILE_RE = re.compile(r"^CARD-(\d{2})-")
+# SPEC.md / PLAN.md (revision 1) and SPEC-r<r>.md / PLAN-r<r>.md (revision r >= 2, SPEC-3 "Revisions").
+DOCUMENT_RE = re.compile(r"^(SPEC|PLAN)(?:-r(\d+))?\.md$")
 STABLE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 KEEP = object()  # "leave unchanged" for optional arguments where None is a meaningful value
@@ -254,11 +257,14 @@ class Document:
     last_message: dict | None = None
     created_at: str | None = None
     alerts: list[str] = field(default_factory=list)
+    # A revision's SPEC (r >= 2): the PR feedback and the user's instructions it was created with.
+    feedback: str | None = None
+    instructions: str | None = None
 
 
 DOCUMENT_OPTIONAL = (
     "queued_questions", "pending_message", "pending_effect", "pending_email", "briefed_session", "reprompts", "blocked_reason", "last_message", "created_at",
-    "alerts",
+    "alerts", "feedback", "instructions",
 )
 CONTROL = ("gen", "owed", "held_answers")
 
@@ -281,7 +287,7 @@ def _read_document(path: Path) -> Document:
 def _validate_document(path: Path, document: Document) -> None:
     _check(path, "status", document.status, DOC_STATUSES)
     _check(path, "attention", document.attention, ATTENTIONS)
-    if document.attention == "blocked" and path.name != "PLAN.md":
+    if document.attention == "blocked" and not path.name.startswith("PLAN"):
         raise VaultError(f"{path}: only PLAN.md can be blocked")
     if (document.attention == "blocked") != bool(document.blocked_reason):
         raise VaultError(f"{path}: `attention: blocked` and `blocked_reason` go together")
@@ -376,6 +382,8 @@ class Card:
     # after, plus its `kind` and resend `attempt`), whose turn end the engine watches; and the alerts recorded for the user (e.g. an orphaned session).
     last_message: dict | None = None
     alerts: list[str] = field(default_factory=list)
+    # The Plan revision whose PLAN created the card (optional frontmatter, omitted at its default: revision 1).
+    revision: int = 1
 
     @property
     def current_evaluator(self) -> str | None:
@@ -397,6 +405,8 @@ def _validate_card(path: Path, card: Card) -> None:
     _control(path, _control_meta(card))
     _check(path, "column", card.column, COLUMNS)
     _check(path, "attention", card.attention, ATTENTIONS)
+    if not isinstance(card.revision, int) or isinstance(card.revision, bool) or card.revision < 1:
+        raise VaultError(f"{path}: invalid revision {card.revision!r}; expected an integer from 1")
     if not isinstance(card.iteration, int) or not 0 <= card.iteration <= MAX_ITERATIONS:
         raise VaultError(f"{path}: invalid iteration {card.iteration!r}; expected an integer from 0 to {MAX_ITERATIONS}")
     for criterion in card.criteria:
@@ -428,7 +438,7 @@ def _render_card(card: Card) -> str:
     for entry in card.log:
         label = {"generator": "Generator", "evaluator": f"Evaluator ({entry.verdict})", "blocked": "Blocked"}[entry.kind]
         lines += _render_item(f"- **[{entry.iteration}] {label}:** ", entry.text)
-    meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | _optional_meta(None, "none", card.question)
+    meta = {name: getattr(card, name) for name in CARD_FRONTMATTER} | ({"revision": card.revision} if card.revision != 1 else {}) | _optional_meta(None, "none", card.question)
     meta |= {name: getattr(card, name) for name in ENGINE_FIELDS if getattr(card, name) not in (None, [], False, 0)}
     return _dump(meta | _control_meta(card), "\n".join(lines).rstrip("\n") + "\n")
 
@@ -437,7 +447,7 @@ def agent_view(path: Path, text: str | None = None) -> str:
     """A vault file (card, SPEC.md or PLAN.md; `text` instead of its content) as the agents see it: without the engine
     control fields, nor (SPEC.md, PLAN.md) the document's `attention` and pending question, which are the user's."""
     meta, body = _load(path, text)
-    hidden = HIDDEN_FROM_AGENTS | (DOCUMENT_USER_FIELDS if path.name in ("SPEC.md", "PLAN.md") else frozenset())
+    hidden = HIDDEN_FROM_AGENTS | (DOCUMENT_USER_FIELDS if DOCUMENT_RE.match(path.name) else frozenset())
     return _dump({name: value for name, value in meta.items() if name not in hidden}, body)
 
 
@@ -510,18 +520,22 @@ def _read_card(path: Path, text: str | None = None) -> Card:
         retry_instructions=meta.get("retry_instructions"),
         last_message=meta.get("last_message"),
         alerts=meta.get("alerts") or [],
+        revision=meta.get("revision", 1),
         **_control(path, meta),
     )
     _validate_card(path, card)
     return card
 
 
-def _cards_from_plan(body: str, timestamp: str) -> list[Card]:
-    """The Backlog cards of a PLAN.md; PlanValidationError unless it decomposes and every card survives the
-    card file round trip (rendered, then read back)."""
+def _cards_from_plan(body: str, timestamp: str, revision: int = 1, existing: frozenset[str] = frozenset()) -> list[Card]:
+    """The Backlog cards of a PLAN.md of `revision`; PlanValidationError unless it decomposes and every card survives the
+    card file round trip (rendered, then read back). A revision r >= 2 continues the numbering of the `existing` cards
+    (the other revisions') and depends only on its own cards."""
+    first = max((int(card_id[5:]) for card_id in existing), default=0) + 1 if revision > 1 else None
     cards = [
         Card(
             id=section.id,
+            revision=revision,
             title=section.title,
             depends_on=section.depends_on,
             updated_at=timestamp,
@@ -530,7 +544,7 @@ def _cards_from_plan(body: str, timestamp: str) -> list[Card]:
             criteria=[Criterion(f"C{n}", text) for n, text in enumerate(section.criteria, 1)],
             references=section.references,
         )
-        for section in parse_plan(body).cards
+        for section in parse_plan(body, first_card=first, other_cards=existing).cards
     ]
     errors = []
     for card in cards:
@@ -577,13 +591,28 @@ class PlanVault:
     def at(cls, base: Path, number: int, slug: str, project: str, index: Index | None = None) -> PlanVault:
         return cls(plans_dir(base) / f"PLAN-{number:03d}-{slug}", project, index)
 
+    def revisions(self) -> list[int]:
+        """1 (SPEC.md, PLAN.md) and every revision r >= 2 with its SPEC-r<r>.md, in order."""
+        found = {int(m.group(2)) for p in self.path.glob("SPEC-r*.md") if (m := DOCUMENT_RE.match(p.name)) and m.group(2) and int(m.group(2)) >= 2}
+        return [1, *sorted(found)]
+
+    @property
+    def revision(self) -> int:
+        """The latest revision: its documents are the Plan's SPEC and PLAN, and its stage is the Plan's."""
+        return self.revisions()[-1]
+
+    def document_path(self, kind: str, revision: int | None = None) -> Path:
+        """SPEC or PLAN (`kind`) of `revision` (default: the latest)."""
+        revision = revision or self.revision
+        return self.path / (f"{kind}.md" if revision == 1 else f"{kind}-r{revision}.md")
+
     @property
     def spec_path(self) -> Path:
-        return self.path / "SPEC.md"
+        return self.document_path("SPEC")
 
     @property
     def plan_path(self) -> Path:
-        return self.path / "PLAN.md"
+        return self.document_path("PLAN")
 
     @property
     def cards_dir(self) -> Path:
@@ -626,13 +655,44 @@ class PlanVault:
             self._sync()
             return document
 
-    def read_spec(self) -> Document:
-        if not self.spec_path.is_file():
-            raise VaultError(f"{self.id}: {self.spec_path} does not exist")
-        return _read_document(self.spec_path)
+    def read_spec(self, revision: int | None = None) -> Document:
+        path = self.document_path("SPEC", revision)
+        if not path.is_file():
+            raise VaultError(f"{self.id}: {path} does not exist")
+        return _read_document(path)
 
-    def read_plan(self) -> Document | None:
-        return _read_document(self.plan_path) if self.plan_path.is_file() else None
+    def read_plan(self, revision: int | None = None) -> Document | None:
+        path = self.document_path("PLAN", revision)
+        return _read_document(path) if path.is_file() else None
+
+    def create_revision(self, feedback: str | None, instructions: str | None) -> int:
+        """Start revision r = latest + 1 with its SPEC-r<r>.md (`under_development`, empty body), carrying the Plan title
+        and creation time, the feedback and the instructions: the Plan is back in Specification. Allowed only once the
+        latest revision's PLAN is approved; every write before then (and the documents of older revisions) stay frozen."""
+        with _LOCK:
+            if self.stage() != "execution":
+                raise FrozenFileError(f"{self.id}: revision {self.revision} is still in {self.stage()}; a new revision starts only after its PLAN is approved")
+            first = self.read_spec(1)
+            revision = self.revision + 1
+            document = Document(
+                "under_development", None, now(), "", title=first.title, created_at=first.created_at,
+                feedback=(feedback or "").strip() or None, instructions=(instructions or "").strip() or None,
+            )
+            _write_document(self.document_path("SPEC", revision), document)
+            self._sync()
+            return revision
+
+    def card_ids(self) -> frozenset[str]:
+        """Every card id with a file (from the file names: no card is read)."""
+        return frozenset(f"CARD-{m.group(1)}" for p in self.cards_dir.glob("CARD-*.md") if (m := CARD_FILE_RE.match(p.name))) if self.cards_dir.is_dir() else frozenset()
+
+    def _decompose(self, body: str) -> list[Card]:
+        """The cards of a PLAN body of the latest revision (PlanValidationError unless valid for it)."""
+        revision = self.revision
+        if revision == 1:
+            return _cards_from_plan(body, now())
+        own = {card.id for card in self.list_cards(strict=False) if card.revision == revision}
+        return _cards_from_plan(body, now(), revision, self.card_ids() - own)
 
     def write_spec(self, *, body: str | None = None, status: str | None = None, session_id: str | None = None, question=KEEP, **extra) -> Document:
         """Update SPEC.md (None keeps a field; `question` is kept unless given, None clears it). Allowed only while the Plan is in Specification.
@@ -658,7 +718,7 @@ class PlanVault:
                 raise FrozenFileError(f"{self.id}: PLAN.md is {state}; it can only change while the Plan is in Planning")
             current = self.read_plan() or Document("under_development", None, "", "")
             if (status or current.status) != "under_development":
-                _cards_from_plan(body if body is not None else current.body, now())
+                self._decompose(body if body is not None else current.body)
             return self._update_document(self.plan_path, current, body, status, session_id, question, **extra)
 
     def _update_document(self, path: Path, current: Document, body, status, session_id, question, **extra) -> Document:
@@ -708,7 +768,7 @@ class PlanVault:
                 if stage != ("specification" if kind == "SPEC" else "planning"):
                     raise FrozenFileError(f"{self.id}: {path.name} is frozen in the {stage} stage")
                 if kind == "PLAN" and document.status != "under_development":
-                    _cards_from_plan(document.body, now())
+                    self._decompose(document.body)
                 document.updated_at = now()
             _write_document(path, document)
             self._sync()
@@ -748,14 +808,27 @@ class PlanVault:
                 log.warning("Skipping an unreadable card file: %s", error)
         return cards
 
+    def cards_created(self) -> bool:
+        """The latest revision's approved PLAN already has its card files (all of them, for a revision r >= 2)."""
+        if self.revision == 1:
+            return self.cards_dir.is_dir() and any(self.cards_dir.iterdir())
+        return {section.id for section in parse_plan(self.read_plan().body).cards} <= self.card_ids()
+
     def create_cards(self) -> list[Card]:
-        """Decompose the approved PLAN.md into `cards/CARD-<kk>-<slug>.md` (Backlog). All or nothing."""
+        """Decompose the latest revision's approved PLAN into `cards/CARD-<kk>-<slug>.md` (Backlog). All or nothing."""
         with _LOCK:
             if self.stage() != "execution":
                 raise VaultError(f"{self.id}: cards are created only from an approved PLAN.md")
-            if self.cards_dir.is_dir() and any(self.cards_dir.iterdir()):
+            if self.cards_created():
                 raise VaultError(f"{self.id}: cards already exist")
-            cards = _cards_from_plan(self.read_plan().body, now())
+            cards = self._decompose(self.read_plan().body)
+            if self.revision > 1:  # next to the earlier revisions' cards, one atomic file each; an interrupted run is completed
+                existing = self.card_ids()
+                for card in cards:
+                    if card.id not in existing:
+                        _atomic_write(self.cards_dir / f"{card.id}-{slugify(card.title)}.md", _render_card(card))
+                self._sync()
+                return cards
             # Written aside (outside the Plan folder, so never committed) and renamed in: all cards or none.
             staging = Path(tempfile.mkdtemp(dir=self.path.parent, prefix=f".{self.path.name}-cards-"))
             for card in cards:

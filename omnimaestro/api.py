@@ -110,17 +110,18 @@ def current_session(label: str, item: Document | Card) -> tuple[str | None, str]
     return item.generator_session_id, "generator"
 
 
-def _item(state, project: str, number: int, label: str, item: Document | Card, cutoff: datetime) -> dict:
+def _item(state, project: str, number: int, label: str, item: Document | Card, cutoff: datetime, revision: int | None = None) -> dict:
+    """`revision`: a document's (SPEC/PLAN of the latest revision unless given)."""
     session, role = current_session(label, item)
     if isinstance(item, Document):
         column, blocked = ("specification" if label == "SPEC" else "planning"), item.blocked_reason
-        extra = {"kind": label.lower(), "title": label, "status": item.status, "session_ids": [s for s in [item.session_id] if s], "alerts": item.alerts}
+        extra = {"kind": label.lower(), "title": label, "status": item.status, "session_ids": [s for s in [item.session_id] if s], "alerts": item.alerts, "revision": revision}
         highlight, awaiting = item.attention != "none" or item.status == "under_review", bool(item.held_answers)
     else:
         column = item.column
         blocked = next((e.text for e in reversed(item.log) if e.kind == "blocked"), None) if item.attention == "blocked" else None
         extra = {
-            "kind": "card", "title": item.title, "status": None, "depends_on": item.depends_on, "iteration": item.iteration, "branch": item.branch,
+            "kind": "card", "title": item.title, "status": None, "depends_on": item.depends_on, "iteration": item.iteration, "branch": item.branch, "revision": item.revision,
             "session_ids": [s for s in [item.generator_session_id, *item.evaluator_session_ids] if s],
             "generator_session_id": item.generator_session_id, "evaluator_session_ids": item.evaluator_session_ids,
             "alerts": item.alerts,  # e.g. an orphaned session
@@ -146,34 +147,45 @@ def plan_view(state, project: str, path: Path, cutoff: datetime, errors: dict[st
         return None
     vault = PlanVault(path, project)
     try:
-        spec, plan, stage = vault.read_spec(), vault.read_plan(), vault.stage()
+        revisions = vault.revisions()
+        documents = {r: (vault.read_spec(r), vault.read_plan(r)) for r in revisions}
+        first, stage = documents[1][0], vault.stage()
     except VaultError as error:
         errors[str(path)] = str(error)
         return None
-    items = [_item(state, project, vault.number, "SPEC", spec, cutoff)]
+    current = revisions[-1]
+    spec, plan = documents[current]
+    items = [_item(state, project, vault.number, "SPEC", spec, cutoff, current)]
     if plan is not None:
-        items.append(_item(state, project, vault.number, "PLAN", plan, cutoff))
+        items.append(_item(state, project, vault.number, "PLAN", plan, cutoff, current))
     for card_path in sorted(vault.cards_dir.glob("CARD-*.md")) if vault.cards_dir.is_dir() else []:
         card_id = card_path.name[:7]
         try:
             items.append(_item(state, project, vault.number, card_id, vault.read_card(card_id), cutoff))
         except VaultError as error:
             errors[str(card_path)] = str(error)
+    # Every revision with its SPEC and PLAN (the latest one's are also in `items`, as SPEC and PLAN).
+    history = [
+        {"revision": r, "spec": _item(state, project, vault.number, "SPEC", s, cutoff, r), "plan": p and _item(state, project, vault.number, "PLAN", p, cutoff, r)}
+        for r, (s, p) in documents.items()
+    ]
+    in_progress = stage != "execution" or any(item["kind"] == "card" and item["column"] != "done" for item in items)
     return {
-        "project": project, "number": vault.number, "id": vault.id, "slug": vault.slug, "title": spec.title, "description": spec.description,
-        "stage": stage, "pull_request": vault.pull_request(), **_pull_request_state(state, project, vault, stage),
+        "project": project, "number": vault.number, "id": vault.id, "slug": vault.slug, "title": first.title, "description": first.description,
+        "stage": stage, "revision": current, "revisions": history,
+        "pull_request": vault.pull_request(), **_pull_request_state(state, project, vault, in_progress),
         "active": any(item["active"] for item in items), "items": items,
     }
 
 
-def _pull_request_state(state, project: str, vault: PlanVault, stage: str) -> dict:
+def _pull_request_state(state, project: str, vault: PlanVault, in_progress: bool) -> dict:
     """`pr_state` (null until published), `pr_refusal` (the last merge refusal: reason, message, checks, comments and
     feedback) and `merge_blocked` (why Merge is unavailable for an open PR, else null)."""
     if vault.pull_request() is None:
         return {"pr_state": None, "pr_refusal": None, "merge_blocked": None}
     record, blocked = state.registry.pr_states.read(project, vault.number), None
     if record["state"] == "open":
-        if stage != "execution":
+        if in_progress:
             blocked = "A revision is in progress"
         elif state.registry.gits[project].plan_unpushed(vault.number):
             blocked = UNPUSHED
@@ -268,7 +280,7 @@ def _read(state, project: str, number: int, card: str) -> tuple[PlanVault, Docum
 def detail(state, project: str, number: int, card: str) -> dict:
     """The item as on the board, plus what the detail modal shows: the document, or the card's tasks, criteria and log."""
     vault, item = _read(state, project, number, card)
-    view = _item(state, project, number, card, item, datetime.now(timezone.utc) - parse_window(DEFAULT_WINDOW))
+    view = _item(state, project, number, card, item, datetime.now(timezone.utc) - parse_window(DEFAULT_WINDOW), vault.revision)
     if isinstance(item, Document):
         return view | {"body": item.body, "description": item.description}
     return view | {

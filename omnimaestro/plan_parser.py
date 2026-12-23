@@ -188,8 +188,12 @@ def _cycles(cards: list[CardSection]) -> list[list[str]]:
     return cycles
 
 
-def parse_plan(text: str) -> ParsedPlan:
-    """Validate the required PLAN.md structure and decompose it; raises PlanValidationError listing every problem."""
+def parse_plan(text: str, *, first_card: int | None = None, other_cards: frozenset[str] = frozenset()) -> ParsedPlan:
+    """Validate the required PLAN.md structure and decompose it; raises PlanValidationError listing every problem.
+
+    A revision's PLAN (SPEC-3 "Revisions") gives `first_card`, the number its cards start from (then sequential), and
+    `other_cards`, the cards of the other revisions, which its `Depends on:` cannot cite.
+    """
     lines = text.splitlines()
     heads = headings(lines)
     errors: list[str] = []
@@ -231,13 +235,22 @@ def parse_plan(text: str) -> ParsedPlan:
         cards.append(_parse_card(card_id, match.group(2).strip(), lines[start + 1 : end], errors))
 
     ids = {c.id for c in cards}
+    if first_card is not None and cards:
+        expected = [f"CARD-{n:02d}" for n in range(first_card, first_card + len(cards))]
+        if [c.id for c in cards] != expected:
+            errors.append(
+                f"The cards of this revision must continue the Plan's numbering: expected {', '.join(expected)} in this order, "
+                f"got {', '.join(c.id for c in cards)}."
+            )
     for card in cards:
         for dep in card.depends_on:
-            if dep not in ids:
+            if dep in other_cards and dep not in ids:
+                errors.append(f'{card.id} depends on {dep}, a card of another revision; "Depends on:" cites only cards of this revision.')
+            elif dep not in ids:
                 errors.append(f"{card.id} depends on unknown card {dep}.")
     for cycle in _cycles(cards):
         errors.append(f"Dependency cycle: {' -> '.join(cycle)}.")
-    for ref in sorted(set(CARD_REF_RE.findall(card_dag or "")) - ids):
+    for ref in sorted(set(CARD_REF_RE.findall(card_dag or "")) - ids - other_cards):
         errors.append(f'"## Card DAG" references unknown card {ref}.')
 
     if errors:
