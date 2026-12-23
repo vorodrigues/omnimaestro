@@ -237,6 +237,20 @@ class Publish(Effect):
 
 
 @dataclass(eq=False)
+class MergePullRequest(Effect):
+    """The user's `Merge` of a published Plan: refused while its branch has unpushed commits; once merged, the card
+    worktrees and branches are removed. `reply` waits for the recorded result."""
+
+    plan: PlanKey
+    url: str
+    reply: asyncio.Future = field(repr=False)
+
+    @property
+    def id(self) -> str:
+        return f"merge-pr:{self.plan[0]}/{self.plan[1]}"
+
+
+@dataclass(eq=False)
 class DeliverAnswer(Effect):
     """Answer the elicitation if Omnigent still holds it (delivered once it leaves the snapshot); `expired` otherwise."""
 

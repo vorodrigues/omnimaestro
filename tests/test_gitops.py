@@ -38,8 +38,15 @@ def changed_files(repo: Path, commit: str) -> list[str]:
 
 
 class FakePullRequests:
+    """Simulated GitHub: `github` is what `gh pr view` shows; `refuse` makes `gh pr merge` fail with that message."""
+
     def __init__(self):
         self.created: list[dict] = []
+        self.github = {"state": "OPEN", "mergeable": "MERGEABLE", "reviewDecision": "", "comments": [], "reviews": []}
+        self.refuse: str | None = None
+        self.check_runs: list[dict] = []  # gh pr checks: name, bucket, link
+        self.logs: dict[str, str] = {}  # check link -> failed-step log
+        self.merged: list[str] = []
 
     def find_open(self, repo, head):
         return next((pr["url"] for pr in self.created if pr["head"] == head), None)
@@ -47,6 +54,21 @@ class FakePullRequests:
     def create(self, repo, head, base, title, body):
         self.created.append({"repo": repo, "head": head, "base": base, "title": title, "body": body, "url": f"https://example.test/pr/{len(self.created) + 1}"})
         return self.created[-1]["url"]
+
+    def view(self, repo, url):
+        return dict(self.github)
+
+    def merge(self, repo, url):
+        if self.refuse:
+            raise GitError(self.refuse)
+        self.merged.append(url)
+        self.github["state"] = "MERGED"
+
+    def checks(self, repo, url):
+        return self.check_runs
+
+    def failed_log(self, repo, link):
+        return self.logs.get(link)
 
 
 @pytest.fixture
@@ -434,6 +456,47 @@ def test_gh_provider_runs_gh_in_the_repo(tmp_path, monkeypatch):
     assert {Path(c["cwd"]).resolve() for c in calls} == {tmp_path.resolve()}
     assert calls[0]["args"] == ["pr", "list", "--head", "omnimaestro/plan-001", "--state", "open", "--json", "url", "--jq", ".[0].url // empty"]
     assert calls[1]["args"] == ["pr", "create", "--head", "omnimaestro/plan-001", "--base", "main", "--title", "T", "--body", "B"]
+
+
+# --- Merge of the PR ---------------------------------------------------------------------
+
+
+FAILED_RUN = "https://github.test/o/r/actions/runs/11/job/22"
+
+
+def refuse_with_a_failed_check(prs: FakePullRequests) -> None:
+    prs.refuse = "Pull request is not mergeable: required status check \"tests\" is failing"
+    prs.check_runs = [
+        {"name": "tests", "bucket": "fail", "link": FAILED_RUN}, {"name": "lint", "bucket": "pass", "link": "https://github.test/lint"},
+    ]
+    prs.logs = {FAILED_RUN: "".join(f"log line {n}\n" for n in range(1, 81))}
+    prs.github["comments"] = [{"author": {"login": "alice"}, "body": "Please fix the tests."}]
+    prs.github["reviews"] = [{"author": {"login": "bob"}, "body": "Changes needed in the loader.", "state": "CHANGES_REQUESTED"}]
+
+
+def test_merge_results_with_simulated_github(pgit, prs):
+    url = "https://example.test/pr/1"
+    assert pgit.merge_pull_request(1, url).state == "merged" and prs.merged == [url]  # success, with a merge commit
+    prs.merged.clear()
+    assert pgit.merge_pull_request(1, url).state == "merged" and prs.merged == []  # already merged on GitHub
+    prs.github["state"] = "CLOSED"
+    assert pgit.merge_pull_request(1, url).state == "closed" and prs.merged == []
+
+    prs.github["state"] = "OPEN"
+    refuse_with_a_failed_check(prs)
+    result = pgit.merge_pull_request(1, url)
+
+    assert result.state == "open" and prs.merged == []
+    refusal = result.refusal
+    assert (refusal["kind"], refusal["reason"]) == ("checks", "Required checks are pending or failing")
+    [check] = refusal["checks"]
+    assert (check["name"], check["link"]) == ("tests", FAILED_RUN)
+    assert check["log"].splitlines() == [f"log line {n}" for n in range(31, 81)]  # the last 50 lines
+    assert refusal["comments"] == [{"author": "alice", "body": "Please fix the tests."}, {"author": "bob", "body": "Changes needed in the loader."}]
+    for text in ("Merge refused: Required checks are pending or failing.", f"- tests: {FAILED_RUN}", "log line 80", "- alice: Please fix the tests.",
+                 "- bob: Changes needed in the loader."):
+        assert text in refusal["feedback"]
+    assert "log line 30\n" not in refusal["feedback"]
 
 
 # --- Reject ---------------------------------------------------------------------------

@@ -25,7 +25,7 @@ from omnimaestro.core import EngineError
 from omnimaestro.core.authority import REJECTING
 from omnimaestro.core.cards import retry_to
 from omnimaestro.events import Event
-from omnimaestro.gitops import GitError, clone_project, create_project
+from omnimaestro.gitops import UNPUSHED, GitError, clone_project, create_project
 from omnimaestro.omnigent import OmnigentError
 from omnimaestro.omnigent_client import OmnigentClient
 from omnimaestro.plan_parser import PlanValidationError
@@ -161,8 +161,23 @@ def plan_view(state, project: str, path: Path, cutoff: datetime, errors: dict[st
             errors[str(card_path)] = str(error)
     return {
         "project": project, "number": vault.number, "id": vault.id, "slug": vault.slug, "title": spec.title, "description": spec.description,
-        "stage": stage, "pull_request": vault.pull_request(), "active": any(item["active"] for item in items), "items": items,
+        "stage": stage, "pull_request": vault.pull_request(), **_pull_request_state(state, project, vault, stage),
+        "active": any(item["active"] for item in items), "items": items,
     }
+
+
+def _pull_request_state(state, project: str, vault: PlanVault, stage: str) -> dict:
+    """`pr_state` (null until published), `pr_refusal` (the last merge refusal: reason, message, checks, comments and
+    feedback) and `merge_blocked` (why Merge is unavailable for an open PR, else null)."""
+    if vault.pull_request() is None:
+        return {"pr_state": None, "pr_refusal": None, "merge_blocked": None}
+    record, blocked = state.registry.pr_states.read(project, vault.number), None
+    if record["state"] == "open":
+        if stage != "execution":
+            blocked = "A revision is in progress"
+        elif state.registry.gits[project].plan_unpushed(vault.number):
+            blocked = UNPUSHED
+    return {"pr_state": record["state"], "pr_refusal": record["refusal"], "merge_blocked": blocked}
 
 
 def _plan_number(text: str | None) -> int | None:
@@ -356,6 +371,17 @@ def api_router() -> APIRouter:
         await _act(_engine(state).reject(project, number))
         state.events.publish(Event("plan_rejecting", project, number))
         return {"project": project, "number": number, "rejecting": True}
+
+    @router.post("/projects/{project}/plans/{number}/merge")
+    async def post_merge(request: Request, project: str, number: int) -> dict:
+        """Synchronous: the resulting PR state and, when GitHub refused the merge, the refusal with the PR feedback."""
+        state = request.app.state
+        _project(state, project)
+        try:
+            result = await _act(_engine(state).merge(project, number))
+        except GitError as error:
+            raise HTTPException(502, str(error)) from None
+        return {"project": project, "number": number, **result}
 
     @router.get(card_path)
     def get_card(request: Request, project: str, number: int, card: str) -> dict:

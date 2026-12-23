@@ -130,6 +130,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .dark .badge.blocked { background: color-mix(in oklab, var(--destructive) 20%, transparent); }
 .badge.waiting { background: var(--sidebar-active); color: var(--sidebar-active-foreground); }
 .badge.alert, .badge.review { background: color-mix(in oklab, var(--warning) 14%, transparent); color: var(--warning); }
+.badge.pr-open { background: color-mix(in oklab, var(--info) 12%, transparent); color: var(--info); }
+.badge.pr-merged { background: color-mix(in oklab, var(--success) 14%, transparent); color: var(--success); }
+.badge.pr-closed { background: color-mix(in oklab, var(--destructive) 10%, transparent); color: var(--destructive); }
 
 /* Layout */
 .topbar { display: flex; align-items: center; gap: 24px; padding: 10px 24px; border-bottom: 1px solid var(--border); background: var(--sidebar); flex-wrap: wrap; }
@@ -172,6 +175,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 .plan-head { border-top: 1px solid var(--border); }
 .plan-id { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 500; }
 .plan-title { color: var(--muted-foreground); }
+.pull-request { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
+.pull-request .reason { margin-top: 0; }
+.pr-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .cell {
   position: relative; box-sizing: border-box; padding: 8px; border-top: 1px solid var(--border); border-left: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 8px; min-height: 48px;

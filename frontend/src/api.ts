@@ -35,8 +35,22 @@ export type PlanView = {
   title: string | null;
   stage: string;
   pull_request: string | null;
+  pr_state: PrState | null; // null until the PR is opened
+  pr_refusal: MergeRefusal | null; // the last refused Merge, kept until the next one
+  merge_blocked: string | null; // why Merge is unavailable for an open PR
   active: boolean;
   items: Item[];
+};
+
+export type PrState = "open" | "merged" | "closed";
+
+export type MergeRefusal = {
+  reason: string;
+  kind: "conflict" | "checks" | "review" | "protection";
+  message: string; // GitHub's answer
+  checks: { name: string; link: string | null; log: string | null }[]; // failed checks, the last 50 lines of their log
+  comments: { author: string; body: string }[]; // comments and reviews
+  feedback: string; // all of the above, as text
 };
 
 export type ProjectRow = { name: string; active: boolean; plans: PlanView[] };
@@ -96,6 +110,9 @@ export const fetchProjects = () => request<{ name: string }[]>("/api/projects");
 
 export const createProject = (name: string, remote: string, mode: "create" | "clone") =>
   post<{ name: string }>("/api/projects", { name, remote, mode });
+
+export const mergePlan = (project: string, number: number) =>
+  post<{ state: PrState; refusal: MergeRefusal | null }>(`/api/projects/${encodeURIComponent(project)}/plans/${number}/merge`, {});
 
 export const createPlan = (project: string, title: string, description: string) =>
   post<PlanView>(`/api/projects/${encodeURIComponent(project)}/plans`, { title, description });

@@ -1,8 +1,9 @@
-"""Git layer: Plan/card branches and worktrees, vault commits, card merges, push + PR, Reject and Project creation."""
+"""Git layer: Plan/card branches and worktrees, vault commits, card merges, push + PR, PR merge, Reject and Project creation."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -26,6 +27,17 @@ TRANSITIONS = {
     "card_done": "{card} done",
     "card_blocked": "{card} blocked",
 }
+
+ACTIONS_JOB_RE = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
+LOG_LINES = 50  # last lines of a failed check's log kept in the merge feedback
+# Why GitHub refused a merge, in the order they are told apart (SPEC-3 "Ação `Merge`").
+MERGE_REFUSALS = {
+    "conflict": "The pull request conflicts with the base branch",
+    "checks": "Required checks are pending or failing",
+    "review": "A review is required or changes were requested",
+    "protection": "A branch protection rule blocks the merge",
+}
+UNPUSHED = "The Plan has commits not pushed to its pull request yet"
 
 # Serializes the operations that write to a worktree's index (commit, merge, worktree add/remove).
 _LOCK = threading.RLock()
@@ -81,6 +93,18 @@ class PullRequestProvider(Protocol):
     def create(self, repo: Path, head: str, base: str, title: str, body: str) -> str:
         """Open a PR and return its URL."""
 
+    def view(self, repo: Path, url: str) -> dict:
+        """`state` (OPEN, MERGED, CLOSED), `mergeable`, `reviewDecision`, and `comments` and `reviews` ({author: {login}, body})."""
+
+    def merge(self, repo: Path, url: str) -> None:
+        """Merge with a merge commit; GitError with GitHub's message when the merge is refused."""
+
+    def checks(self, repo: Path, url: str) -> list[dict]:
+        """The PR checks: `name`, `bucket` (pass, fail, pending, skipping, cancel) and `link`."""
+
+    def failed_log(self, repo: Path, link: str) -> str | None:
+        """The failed-step log of the GitHub Actions job behind a check link, if there is one."""
+
 
 class GhPullRequests:
     """PRs through the GitHub CLI, run inside the repo so `gh` resolves it from `origin`."""
@@ -97,6 +121,27 @@ class GhPullRequests:
     def create(self, repo: Path, head: str, base: str, title: str, body: str) -> str:
         return self._gh(repo, "pr", "create", "--head", head, "--base", base, "--title", title, "--body", body).splitlines()[-1]
 
+    def view(self, repo: Path, url: str) -> dict:
+        return json.loads(self._gh(repo, "pr", "view", url, "--json", "state,mergeable,reviewDecision,comments,reviews"))
+
+    def merge(self, repo: Path, url: str) -> None:
+        result = subprocess.run(["gh", "pr", "merge", url, "--merge"], cwd=repo, capture_output=True, text=True)
+        if result.returncode:
+            raise GitError((result.stderr or result.stdout).strip() or f"gh pr merge exited with {result.returncode}")
+
+    def checks(self, repo: Path, url: str) -> list[dict]:
+        # Exits non-zero with failing (1) or pending (8) checks; the JSON is still printed.
+        result = subprocess.run(["gh", "pr", "checks", url, "--json", "name,bucket,link"], cwd=repo, capture_output=True, text=True)
+        return json.loads(result.stdout) if result.stdout.strip().startswith("[") else []
+
+    def failed_log(self, repo: Path, link: str) -> str | None:
+        match = ACTIONS_JOB_RE.search(link or "")
+        if not match:
+            return None
+        job = ["--job", match.group(2)] if match.group(2) else []
+        result = subprocess.run(["gh", "run", "view", match.group(1), *job, "--log-failed"], cwd=repo, capture_output=True, text=True)
+        return result.stdout if result.returncode == 0 and result.stdout.strip() else None
+
 
 # --- Plans and cards ------------------------------------------------------------
 
@@ -106,6 +151,26 @@ class MergeResult:
     merged: bool
     conflicts: tuple[str, ...] = ()  # conflicting files when not merged
     commit: str | None = None  # Plan branch HEAD after the merge
+
+
+@dataclass(frozen=True)
+class PullRequestMerge:
+    state: str  # merged | closed | open (the merge was refused)
+    refusal: dict | None = None  # reason, message, checks, comments and feedback (text) of a refusal
+
+
+def merge_feedback(reason: str, message: str, checks: list[dict], comments: list[dict]) -> str:
+    """The PR feedback of a refused merge as text (what a fix starts from)."""
+    lines = [f"Merge refused: {reason}.", *([f"GitHub: {message}"] if message else [])]
+    if checks:
+        lines += ["", "Failed checks:"]
+        for check in checks:
+            lines.append(f"- {check['name']}: {check['link'] or 'no link'}")
+            if check["log"]:
+                lines += ["  ```", *(f"  {line}" for line in check["log"].splitlines()), "  ```"]
+    if comments:
+        lines += ["", "Comments and reviews:", *(f"- {c['author']}: {c['body']}" for c in comments)]
+    return "\n".join(lines) + "\n"
 
 
 class ProjectGit:
@@ -263,23 +328,69 @@ class ProjectGit:
         ahead = _run(self.plan_worktree(number), "rev-list", "--count", f"origin/{branch}..{branch}", check=False)
         return ahead.returncode != 0 or int(ahead.stdout.strip() or 0) > 0
 
+    def merge_pull_request(self, number: int, url: str) -> PullRequestMerge:
+        """Merge the Plan's PR (merge commit): `merged` (also when GitHub already merged it), `closed`, or `open` with the
+        refusal and the PR feedback (failed checks with the last LOG_LINES of their log, comments and reviews)."""
+        worktree = self.plan_worktree(number)
+        pr = self.prs.view(worktree, url)
+        if pr.get("state") in ("MERGED", "CLOSED"):
+            return PullRequestMerge(pr["state"].lower())
+        try:
+            self.prs.merge(worktree, url)
+            return PullRequestMerge("merged")
+        except GitError as error:
+            message = str(error)
+        checks = self.prs.checks(worktree, url)
+        failed = [check for check in checks if check.get("bucket") in ("fail", "cancel")]
+        if pr.get("mergeable") == "CONFLICTING":
+            reason = "conflict"
+        elif failed or any(check.get("bucket") == "pending" for check in checks):
+            reason = "checks"
+        elif pr.get("reviewDecision") in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
+            reason = "review"
+        else:
+            reason = "protection"
+        failed = [
+            {"name": check.get("name") or "", "link": check.get("link") or None,
+             "log": "\n".join(log.splitlines()[-LOG_LINES:]) if (log := self.prs.failed_log(worktree, check.get("link") or "")) else None}
+            for check in failed
+        ]
+        comments = [
+            {"author": (item.get("author") or {}).get("login") or "unknown", "body": item["body"].strip()}
+            for item in [*(pr.get("comments") or []), *(pr.get("reviews") or [])] if (item.get("body") or "").strip()
+        ]
+        refusal = {
+            "reason": MERGE_REFUSALS[reason], "kind": reason, "message": message, "checks": failed, "comments": comments,
+            "feedback": merge_feedback(MERGE_REFUSALS[reason], message, failed, comments),
+        }
+        return PullRequestMerge("open", refusal)
+
+    def remove_card_worktrees(self, number: int) -> None:
+        """Remove the worktrees and local branches of the Plan's cards; the Plan's own stay (idempotent)."""
+        own = re.compile(rf"^{re.escape(plan_branch(number))}-card-\d{{2}}$")
+        with _LOCK:
+            self._remove(own, list(self.worktrees.glob(f"{self.plan_worktree(number).name}-card-*")))
+
     def reject_plan(self, plan: PlanVault) -> None:
         """Remove the Plan's and its cards' worktrees, their local branches and the Plan folder; drop it from the index (idempotent)."""
         own = re.compile(rf"^{re.escape(plan_branch(plan.number))}(-card-\d{{2}})?$")
         with _LOCK:
-            for path, branch in self._registered_worktrees().items():
-                if branch and own.match(branch):
-                    _run(self.project_dir, "worktree", "remove", "--force", str(path))
-            # Leftovers of an interrupted run.
-            for path in [self.plan_worktree(plan.number), *self.worktrees.glob(f"{self.plan_worktree(plan.number).name}-card-*")]:
-                shutil.rmtree(path, ignore_errors=True)
-            _run(self.project_dir, "worktree", "prune")
-            for branch in _run(self.project_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads/omnimaestro/").stdout.split():
-                if own.match(branch):
-                    _run(self.project_dir, "branch", "-D", branch)
+            self._remove(own, [self.plan_worktree(plan.number), *self.worktrees.glob(f"{self.plan_worktree(plan.number).name}-card-*")])
             shutil.rmtree(plan.path, ignore_errors=True)
             if plan.index is not None:
                 plan.index.refresh_plan(plan.project, plan.path)
+
+    def _remove(self, own: re.Pattern, leftovers: list[Path]) -> None:
+        """Remove the worktrees with a branch matching `own`, the `leftovers` of an interrupted run, and those branches."""
+        for path, branch in self._registered_worktrees().items():
+            if branch and own.match(branch):
+                _run(self.project_dir, "worktree", "remove", "--force", str(path))
+        for path in leftovers:
+            shutil.rmtree(path, ignore_errors=True)
+        _run(self.project_dir, "worktree", "prune")
+        for branch in _run(self.project_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads/omnimaestro/").stdout.split():
+            if own.match(branch):
+                _run(self.project_dir, "branch", "-D", branch)
 
 
 # --- Projects -----------------------------------------------------------------

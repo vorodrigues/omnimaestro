@@ -40,7 +40,10 @@ result), card_submitted (summary, iteration); card_dispatched; card_retried (ins
 card_reviewing (divergences); card_evaluated (verdict, divergences); card_rejected (iteration); card_merge_conflict
 (iteration, conflicts); card_done (commit); card_reprompted (role, attempt); card_blocked (reason); session_interrupted;
 session_orphaned (reason); plan_published (url); plan_publish_failed (error); message_resent (attempt); spec_alerted
-(reason).
+(reason); pull_request_merged, pull_request_closed; pull_request_refused (reason).
+
+`Merge` (SPEC-3): the user merges a published Plan's PR, synchronously; its state (`open`, `merged`, `closed`) and last
+refusal live in `registry.pr_states`, outside the vault. A merged Plan is never pushed nor committed again.
 """
 
 from __future__ import annotations
@@ -67,11 +70,11 @@ from omnimaestro.core.cards import ACTIVE_COLUMNS, EVALUATOR, GENERATOR, PROBLEM
 from omnimaestro.core.executors import Executors
 from omnimaestro.core.hints import HintListener
 from omnimaestro.core.model import (
-    PLAN, SPEC, Archive, Chat, Command, Commit, DeliverAnswer, Done, Effect, Hint, Interrupt, Key, Merge, Message, Observation, Observe, PlanKey,
-    PrepareMessage, PreparePlan, Publish, RejectPlan, SendEmail, SendMessage, StartSession, Tick, ToolCall, Wake,
+    PLAN, SPEC, Archive, Chat, Command, Commit, DeliverAnswer, Done, Effect, Hint, Interrupt, Key, Merge, MergePullRequest, Message, Observation, Observe,
+    PlanKey, PrepareMessage, PreparePlan, Publish, RejectPlan, SendEmail, SendMessage, StartSession, Tick, ToolCall, Wake,
 )
 from omnimaestro.events import Event, EventBus
-from omnimaestro.gitops import GitError, card_branch
+from omnimaestro.gitops import UNPUSHED, GitError, card_branch
 from omnimaestro.mcp_server import TOOL_RULES, OmnimaestroTools, Owner, ToolError, _text_result
 from omnimaestro.notifications import (
     Notification, Notifier, render_card_blocked, render_card_done, render_document_submitted, render_plan_blocked, render_question,
@@ -118,6 +121,7 @@ class PlanView:
     plan: Document | None
     cards: list[Card] = field(default_factory=list)  # read by `_views` only, in execution
     broken: bool = False  # a card file cannot be read
+    merged: bool = False  # its PR is merged: never pushed nor committed again
 
     @property
     def key(self) -> PlanKey:
@@ -199,7 +203,7 @@ def _require_review(label: str, document: Document | None, expected_updated_at: 
 
 class Engine:
     """Public API (every action returns after its validation and intent write, before any effect): create_plan,
-    approve, regenerate, reject, chat, answer, retry; tool_call for the MCP server; active_sessions for the UI."""
+    approve, regenerate, reject, chat, answer, retry, merge; tool_call for the MCP server; active_sessions for the UI."""
 
     def __init__(
         self, registry: Registry, events: EventBus, notifier: Notifier, client: OmnigentClient, setup: OmnigentSetup, config: Config,
@@ -308,6 +312,11 @@ class Engine:
 
     async def retry(self, project: str, number: int, card: str, instructions: str | None = None) -> None:
         return await self._command("retry", project=project, number=number, card=card, instructions=instructions)
+
+    async def merge(self, project: str, number: int) -> dict:
+        """Merge the Plan's PR and return {state, refusal} once recorded. A Plan already `merged` or `closed` is left
+        as it is; refused while the Plan has commits not pushed yet (or owed) or another Merge of it runs."""
+        return await self._command("merge", project=project, number=number)
 
     async def tool_call(self, session_id: str | None, name: str, arguments: dict) -> dict:
         """An MCP tools/call, applied by the authority; returns the MCP CallToolResult."""
@@ -427,6 +436,7 @@ class Engine:
                     self.rejecting.add((project, vault.number))
                 try:
                     view = PlanView(project, vault.number, vault, vault.stage(), vault.read_spec(), vault.read_plan())
+                    view.merged = self._pr_state(view) == "merged"
                 except VaultError as error:
                     log.warning("Engine: skipping an unreadable Plan: %s", error)
                     unreadable.add(str(path))
@@ -440,6 +450,10 @@ class Engine:
                         unreadable.add(str(card_path))
                         view.broken = True
         return views, unreadable
+
+    def _pr_state(self, view: PlanView) -> str | None:
+        """`open`, `merged` or `closed` once published (a published Plan without a recorded state is `open`)."""
+        return self.registry.pr_states.read(view.project, view.number)["state"] if view.vault.pull_request() else None
 
     def _view(self, project: str, number: int) -> PlanView | None:
         try:
@@ -557,6 +571,8 @@ class Engine:
                     self._emit(SendEmail(key, effect.id, notification))
             elif effect.type == "commit":
                 transition = effect.data["transition"]
+                if view.merged:
+                    continue
                 if any(isinstance(e, Commit) and e.vault.path == view.vault.path for e in self.inflight.values()):
                     continue
                 if transition == "plan_approved" and not view.vault.cards_dir.is_dir():
@@ -564,7 +580,7 @@ class Engine:
                 self._emit(Commit(key, effect.id, view.vault, transition, label if isinstance(target, Card) else None))
             elif effect.type == "interrupt":
                 self._emit(Interrupt(key, effect.id, effect.data["session_id"]))
-            elif effect.type == "publish" and self._publishable(view):
+            elif effect.type == "publish" and self._publishable(view) and not view.merged:
                 title = f"{view.vault.id}: {view.spec.title or view.vault.slug}"
                 self._emit(Publish(key, effect.id, view.vault, title, rules.pr_body(view.vault, view.spec, view.cards)))
 
@@ -725,7 +741,7 @@ class Engine:
     def _owe_publish(self, view: PlanView, tick: bool) -> None:
         """A complete Plan without PR nor owed publish (e.g. finished by an older engine) owes one, on its last card; at
         every tick, a published Plan pushes the commits made since its PR, if any (never a second PR)."""
-        if not view.cards or any(effect.type == "publish" for card in view.cards for effect in card.owed) or not self._publishable(view):
+        if view.merged or not view.cards or any(effect.type == "publish" for card in view.cards for effect in card.owed) or not self._publishable(view):
             return
         last = view.cards[-1]
         if view.vault.pull_request() is None:
@@ -849,11 +865,33 @@ class Engine:
         if project not in self.registry.projects:
             raise EngineError(f"Unknown Project {project!r}")
         vault = self.registry.plan_vault(project, number)
+        state = self.registry.pr_states.read(project, number)["state"] if vault.pull_request() else "open"
+        if state != "open":
+            raise EngineError(f"{project} {vault.id}: its pull request is {state}; it cannot be rejected")
         marker = vault.path / REJECTING
         if not marker.exists():
             marker.write_text("")
         self.rejecting.add((project, number))
         return None
+
+    def _cmd_merge(self, reply, project: str, number: int):
+        view = self._plan(project, number)
+        url = view.vault.pull_request()
+        if url is None:
+            raise EngineError(f"{project} {view.vault.id} has no pull request yet")
+        current = self.registry.pr_states.read(project, number)
+        if current["state"] != "open":
+            return {"state": current["state"], "refusal": None}  # already merged or closed: nothing changes
+        if view.stage != "execution":
+            raise EngineError(f"{project} {view.vault.id}: a revision is in progress")
+        cards = view.vault.list_cards(strict=False)
+        if any(effect.type in ("commit", "publish") for target in [view.spec, view.plan, *cards] if target is not None for effect in target.owed):
+            raise EngineError(UNPUSHED)
+        effect = MergePullRequest(view.key, url, reply)
+        if effect.id in self.inflight:
+            raise EngineError(f"{project} {view.vault.id}: a Merge is already running")
+        self._emit(effect)
+        return DEFERRED
 
     def _cmd_chat(self, reply, project: str, number: int, card: str, text: str):
         if not text.strip():
@@ -1598,6 +1636,22 @@ class Engine:
         if effect.effect_id:
             effect.vault.settle_effect(key[2], effect.effect_id)
 
+    def _done_MergePullRequest(self, effect: MergePullRequest, result, error) -> None:
+        """Record the state (a refusal keeps `open` and replaces the last refusal; merged or closed clear it), then reply."""
+        if error is None and result is None:
+            error = EngineError(UNPUSHED)
+        if error is not None:
+            if not effect.reply.done():
+                effect.reply.set_exception(error)
+            return
+        self.registry.pr_states.record(*effect.plan, result.state, result.refusal)
+        if result.refusal is not None:
+            self._publish("pull_request_refused", effect.plan, reason=result.refusal["reason"])
+        else:
+            self._publish(f"pull_request_{result.state}", effect.plan)
+        if not effect.reply.done():
+            effect.reply.set_result({"state": result.state, "refusal": result.refusal})
+
     def _done_Archive(self, effect: Archive, result, error) -> None:
         if error is not None:
             log.warning("Archiving session %s failed: %s", effect.session_id, error)
@@ -1607,6 +1661,7 @@ class Engine:
             self._retry_later(effect.id, f"Rejecting {effect.plan[0]} PLAN-{effect.plan[1]:03d}", error)
             return
         self._succeeded(effect.id)
+        self.registry.pr_states.forget(*effect.plan)
         self.rejecting.discard(effect.plan)
         for key in [k for k in self.leases if k[:2] == effect.plan]:
             del self.leases[key]

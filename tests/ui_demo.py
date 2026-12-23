@@ -6,7 +6,9 @@
 DIR must not exist. The index and worktrees go to DIR/xdg-state, git ignores the user's config. In `live`, play an
 agent through MCP: `curl -X POST :PORT/mcp -H 'X-Omnimaestro-Session: <session_id from /api/board>' -d <tools/call>`; end its turn with `POST :PORT/demo/reply {session, text}`, ask a question with `POST :PORT/demo/ask {session, count?}` (1 item
 by default, `count: 3` for three). `POST :PORT/demo/iterations` plays a new `with-remote` Plan to its Backlog and has its CARD-01
-rejected 3 times (blocked; Retry it from the modal), while its CARD-03 runs its first attempt.
+rejected 3 times (blocked; Retry it from the modal), while its CARD-03 runs its first attempt. `POST /demo/published` plays a
+new one-card `with-remote` Plan to its open PR; `POST /demo/github {refuse, delay?}` makes the simulated GitHub refuse the next
+Merge (a failing check, comments and a review) or accept it, answering after `delay` seconds.
 """
 
 import asyncio
@@ -94,8 +96,12 @@ def fake_controls(app, fake) -> None:
     gives it a pending AskUserQuestion of `count` items (the fake's hooks, for playing agents from the browser checks);
     `POST /demo/iterations` plays a card to blocked after 3 rejections."""
     from fastapi import Body
-    from test_core_cards import assigned, evaluate, generate, to_backlog
+    import time
+
+    from test_core_cards import assigned, evaluate, finish, generate, to_backlog
     from test_core import until
+    from test_core_merge import ONE_CARD_PLAN
+    from test_gitops import refuse_with_a_failed_check
 
     asked = [
         {"question": "Which catalog should the tables use?", "header": "Catalog", "multiSelect": False,
@@ -127,7 +133,25 @@ def fake_controls(app, fake) -> None:
         await until(lambda: vault.read_card("CARD-01").attention == "blocked")
         return {"plan": vault.number, "blocked": "CARD-01", "first_attempt": "CARD-03"}
 
-    for path, handler in (("/demo/reply", reply), ("/demo/ask", ask), ("/demo/iterations", iterations)):
+    async def published() -> dict:
+        vault = await to_backlog(app, fake, ONE_CARD_PLAN, title="Merge")
+        await assigned(app, vault, "CARD-01")
+        await finish(app, fake, vault, "CARD-01")
+        await until(lambda: vault.pull_request() is not None)
+        return {"plan": vault.number, "pull_request": vault.pull_request()}
+
+    def github(body: dict = Body(...)) -> dict:
+        prs = app.state.prs
+        if body.get("refuse"):
+            refuse_with_a_failed_check(prs)
+        else:
+            prs.refuse = None
+        view, delay = type(prs).view, float(body.get("delay", 0))
+        prs.view = lambda repo, url: (time.sleep(delay), view(prs, repo, url))[1]
+        return {}
+
+    routes = (("/demo/reply", reply), ("/demo/ask", ask), ("/demo/iterations", iterations), ("/demo/published", published), ("/demo/github", github))
+    for path, handler in routes:
         app.add_api_route(path, handler, methods=["POST"])
         app.router.routes.insert(0, app.router.routes.pop())  # ahead of the UI mount at `/`
 

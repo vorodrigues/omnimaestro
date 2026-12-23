@@ -7,6 +7,7 @@ from pathlib import Path
 
 from omnimaestro.gitops import ProjectGit
 from omnimaestro.index import Index
+from omnimaestro.pr_state import PullRequestStates
 from omnimaestro.projects import Project
 from omnimaestro.vault import PlanVault, VaultError, plan_dirs
 
@@ -14,9 +15,12 @@ PLAN_WORKTREE_RE = re.compile(r"^plan-(\d{3,})$")  # card worktrees (`plan-<nnn>
 
 
 class Registry:
-    def __init__(self, projects: list[Project], index: Index, worktrees_root: Path, *, versioning: bool):
+    def __init__(
+        self, projects: list[Project], index: Index, worktrees_root: Path, *, versioning: bool, pr_states: PullRequestStates | None = None,
+    ):
         self.projects = {project.name: project for project in projects}
         self.index = index
+        self.pr_states = pr_states  # each published Plan's PR state and last merge refusal (set by the app)
         self.versioning = versioning
         self.worktrees_root = worktrees_root
         self.gits = {project.name: ProjectGit(project.path, worktrees_root, versioning=versioning) for project in projects}

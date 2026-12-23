@@ -12,8 +12,8 @@ import logging
 
 from omnimaestro.agents import OmnigentSetup
 from omnimaestro.core.model import (
-    Archive, Chat, Commit, DeliverAnswer, Effect, Interrupt, Merge, Observation, Observe, PrepareMessage, PreparePlan, Publish, RejectPlan, SendEmail,
-    SendMessage, StartSession,
+    Archive, Chat, Commit, DeliverAnswer, Effect, Interrupt, Merge, MergePullRequest, Observation, Observe, PrepareMessage, PreparePlan, Publish,
+    RejectPlan, SendEmail, SendMessage, StartSession,
 )
 from omnimaestro.notifications import Notifier
 from omnimaestro.omnigent_client import (
@@ -163,6 +163,22 @@ class Executors:
             return git.publish_plan(number, effect.title, effect.body)
 
         return await asyncio.to_thread(publish)
+
+    async def _MergePullRequest(self, effect: MergePullRequest):
+        """The PullRequestMerge, or None when the Plan branch has unpushed commits (refused); a merged Plan loses its card
+        worktrees and branches."""
+        project, number = effect.plan
+        git = self.registry.gits[project]
+
+        def merge():
+            if git.plan_unpushed(number):
+                return None
+            result = git.merge_pull_request(number, effect.url)
+            if result.state == "merged":
+                git.remove_card_worktrees(number)
+            return result
+
+        return await asyncio.to_thread(merge)
 
     async def _DeliverAnswer(self, effect: DeliverAnswer) -> str:
         """`delivered`, `pending` (answered, still in the snapshot: check again) or `expired` (Omnigent no longer has it)."""

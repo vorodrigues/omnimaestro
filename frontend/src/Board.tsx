@@ -1,5 +1,5 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
-import { attempt, type Board as BoardData, type Column, type DocStatus, type Filters, type Item, type PlanView, type ProjectRow } from "./api";
+import { attempt, type Board as BoardData, type Column, type DocStatus, type Filters, type Item, mergePlan, type PlanView, type ProjectRow } from "./api";
 import { PlanForm, ProjectForm } from "./Forms";
 
 export type Selection = { project: string; plan: number; card: string };
@@ -124,7 +124,7 @@ function ProjectBlock({ project, expansion, selected, onSelect, onChanged }: Blo
       {expanded && (
         <>
           {project.plans.map((plan) => (
-            <PlanRow key={plan.number} plan={plan} expansion={expansion} selected={selected} onSelect={onSelect} />
+            <PlanRow key={plan.number} plan={plan} expansion={expansion} selected={selected} onSelect={onSelect} onChanged={onChanged} />
           ))}
           {project.plans.length === 0 && <div className="wide-row muted"><span>No Plans match the filters.</span></div>}
           <div className="wide-row">
@@ -136,7 +136,9 @@ function ProjectBlock({ project, expansion, selected, onSelect, onChanged }: Blo
   );
 }
 
-function PlanRow({ plan, expansion, selected, onSelect }: { plan: PlanView; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"] }) {
+type PlanRowProps = { plan: PlanView; expansion: Expansion; selected: Selection | null; onSelect: Props["onSelect"]; onChanged: () => void };
+
+function PlanRow({ plan, expansion, selected, onSelect, onChanged }: PlanRowProps) {
   const key = `plan:${plan.project}/${plan.number}`;
   const expanded = expansion.isExpanded(key, () => startsExpanded(plan));
   return (
@@ -146,9 +148,7 @@ function PlanRow({ plan, expansion, selected, onSelect }: { plan: PlanView; expa
         <div className="row-text">
           <span className="plan-id">{plan.id}</span>
           <span className="plan-title">{plan.title}</span>
-          {plan.pull_request && (
-            <a href={plan.pull_request} target="_blank" rel="noreferrer">Pull request</a>
-          )}
+          {plan.pull_request && <PullRequest plan={plan} url={plan.pull_request} onChanged={onChanged} />}
           {!expanded && <Highlights items={plan.items} />}
         </div>
       </div>
@@ -167,6 +167,44 @@ function PlanRow({ plan, expansion, selected, onSelect }: { plan: PlanView; expa
         );
       }) : <Counts items={plan.items} />}
     </>
+  );
+}
+
+// The PR link, its state and Merge (SPEC-3, Ação `Merge`): synchronous, so the button shows the progress until GitHub's
+// answer; a refusal's reason stays under it (the full feedback in its tooltip) until the next Merge.
+function PullRequest({ plan, url, onChanged }: { plan: PlanView; url: string; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const state = plan.pr_state ?? "open";
+  const merge = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await mergePlan(plan.project, plan.number);
+      onChanged();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pull-request" data-pr-state={state}>
+      <div className="pr-line">
+        <a href={url} target="_blank" rel="noreferrer">Pull request</a>
+        <span className={`badge pr-${state}`} data-pr-state={state}>{state}</span>
+        {state === "open" && (
+          <button type="button" className="btn sm" disabled={busy || plan.merge_blocked !== null} aria-busy={busy} onClick={merge}>
+            {busy ? "Merging..." : "Merge"}
+          </button>
+        )}
+      </div>
+      {state === "open" && plan.merge_blocked && <div className="muted">{plan.merge_blocked}</div>}
+      {state === "open" && plan.pr_refusal && !busy && (
+        <div className="reason" data-refusal={plan.pr_refusal.kind} title={plan.pr_refusal.feedback}>Merge refused: {plan.pr_refusal.reason}</div>
+      )}
+      {error && <div className="reason" role="alert">{error}</div>}
+    </div>
   );
 }
 
