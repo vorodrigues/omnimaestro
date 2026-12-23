@@ -13,12 +13,13 @@ import logging
 from omnimaestro.agents import OmnigentSetup
 from omnimaestro.core.model import (
     Archive, Chat, Commit, DeliverAnswer, Effect, Interrupt, Merge, MergePullRequest, Observation, Observe, PrepareMessage, PreparePlan, Publish,
-    RejectPlan, SendEmail, SendMessage, StartSession,
+    Published, RejectPlan, SendEmail, SendMessage, StartSession,
 )
 from omnimaestro.notifications import Notifier
 from omnimaestro.omnigent_client import (
     Delivery, OmnigentAPIError, OmnigentClient, Outgoing, _normalized, _user_text, last_assistant_text, session_key,
 )
+from omnimaestro.pr_state import pull_request_view
 from omnimaestro.registry import Registry
 from omnimaestro.vault import allocate_plan_number
 
@@ -150,19 +151,27 @@ class Executors:
 
         return await asyncio.to_thread(merge)
 
-    async def _Publish(self, effect: Publish) -> str | bool | None:
-        """The new PR URL; when `PR.md` already records the PR, True once the later commits were pushed, None when there
-        were none."""
+    async def _Publish(self, effect: Publish) -> Published | bool | None:
+        """Published when the latest revision has no PR record yet; else True once the later commits were pushed, None
+        when there were none."""
         project, number, _ = effect.key
         git = self.registry.gits[project]
 
         def publish():
-            if effect.vault.pull_request():
+            revision = effect.vault.revision
+            pr = pull_request_view(self.registry.pr_states.history(effect.vault), revision)
+            if pr["current"]:
                 if git.plan_unpushed(number):
                     git.push_plan(number)
                     return True
                 return None
-            return git.publish_plan(number, effect.title, effect.body)
+            previous = None
+            if pr["url"] is not None:  # a revision r >= 2: the previous record's PR, if GitHub still shows it open
+                previous = git.pull_request_state(number, pr["url"])
+                if previous == "open":
+                    git.push_plan(number)
+                    return Published(revision, pr["url"], opened=False)
+            return Published(revision, git.publish_plan(number, effect.title, effect.body), opened=True, previous=previous)
 
         return await asyncio.to_thread(publish)
 

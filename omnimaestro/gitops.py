@@ -320,6 +320,10 @@ class ProjectGit:
         self.push_plan(number)
         return self.prs.find_open(worktree, branch) or self.prs.create(worktree, branch, default_branch(self.project_dir), title, body)
 
+    def pull_request_state(self, number: int, url: str) -> str:
+        """`open`, `merged` or `closed`, as GitHub shows the PR now."""
+        return self.prs.view(self.plan_worktree(number), url)["state"].lower()
+
     def push_plan(self, number: int) -> None:
         _run(self.plan_worktree(number), "push", "--set-upstream", "origin", plan_branch(number))
 

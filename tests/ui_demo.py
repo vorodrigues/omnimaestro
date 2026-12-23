@@ -146,8 +146,9 @@ def fake_controls(app, fake) -> None:
         vault = await to_backlog(app, fake, ONE_CARD_PLAN, title="Merge")
         await assigned(app, vault, "CARD-01")
         await finish(app, fake, vault, "CARD-01")
-        await until(lambda: vault.pull_request() is not None)
-        return {"plan": vault.number, "pull_request": vault.pull_request()}
+        history = app.state.registry.pr_states.history
+        await until(lambda: history(vault))
+        return {"plan": vault.number, "pull_request": history(vault)[-1]["url"]}
 
     async def revision(body: dict = Body(...)) -> dict:
         number, engine = int(body["plan"]), app.state.engine

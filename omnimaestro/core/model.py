@@ -223,7 +223,9 @@ class Merge(Effect):
 
 @dataclass(eq=False)
 class Publish(Effect):
-    """Push the Plan branch and open its PR, unless `PR.md` records one: then only push the commits made since."""
+    """Push the Plan branch and open its PR, unless the latest revision has its PR record: then only push the commits
+    made since. A revision r >= 2 without its record goes to the previous record's PR while GitHub shows it open, else
+    to a new PR (SPEC-3-1 "Publicação de uma revision")."""
 
     key: Key  # the card whose file owes the publish
     effect_id: str
@@ -234,6 +236,17 @@ class Publish(Effect):
     @property
     def id(self) -> str:
         return f"publish:{self.key[0]}/{self.key[1]}"
+
+
+@dataclass(frozen=True)
+class Published:
+    """Result of a Publish that owes the record of `revision`: its PR `url`, whether that PR was `opened` now, and the
+    state (`merged`, `closed`) GitHub showed for the previous record's PR, if it was not open."""
+
+    revision: int
+    url: str
+    opened: bool
+    previous: str | None = None
 
 
 @dataclass(eq=False)

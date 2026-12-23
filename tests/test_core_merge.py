@@ -37,28 +37,28 @@ def remote_head(project) -> str:
 def test_merge_results_through_the_api(project, fake):
     async def scenario():
         async with running(project.parent, fake) as app, api(app) as http:
-            await published(app, fake)
-            prs = app.state.prs
+            vault = await published(app, fake)
+            prs, states, url = app.state.prs, app.state.registry.pr_states, "https://example.test/pr/1"
             assert (await plan_row(http))["pr_state"] == "open"
             refuse_with_a_failed_check(prs)
             refused = (await http.post(MERGE)).json()
-            assert refused["state"] == "open" and refused["refusal"]["reason"] == "Required checks are pending or failing"
+            assert refused["state"] == "refused" and refused["refusal"]["reason"] == "Required checks are pending or failing"
             row = await plan_row(http)
-            assert (row["pr_state"], row["pr_refusal"]) == ("open", refused["refusal"])  # recorded as the last refusal
+            assert (row["pr_state"], row["pr_refusal"]) == ("refused", refused["refusal"])  # recorded as the last refusal
             assert row["pr_refusal"]["checks"][0]["name"] == "tests" and len(row["pr_refusal"]["checks"][0]["log"].splitlines()) == 50
             assert [c["author"] for c in row["pr_refusal"]["comments"]] == ["alice", "bob"]
             prs.github["state"] = "CLOSED"
             assert (await http.post(MERGE)).json()["state"] == "closed"
             assert (await plan_row(http))["pr_state"] == "closed"
-            app.state.registry.pr_states.record(PROJECT, 1, "open", None)
+            states.record_state(vault, url, "open")
             prs.github["state"], prs.refuse = "MERGED", None  # merged on GitHub meanwhile
             assert (await http.post(MERGE)).json()["state"] == "merged" and prs.merged == []
-            app.state.registry.pr_states.record(PROJECT, 1, "open", None)
+            states.record_state(vault, url, "open")
             prs.github["state"] = "OPEN"
             assert (await http.post(MERGE)).json() == {"project": PROJECT, "number": 1, "state": "merged", "refusal": None}
             assert prs.merged == ["https://example.test/pr/1"]
             assert [k for k in kinds(app) if k.startswith("pull_request_")] == [
-                "pull_request_refused", "pull_request_closed", "pull_request_merged", "pull_request_merged",
+                "pull_request_recorded", "pull_request_refused", "pull_request_closed", "pull_request_merged", "pull_request_merged",
             ]
 
     asyncio.run(scenario())
@@ -79,7 +79,7 @@ def test_the_state_and_last_refusal_survive_a_restart_without_any_commit(project
     async def second_run():
         async with running(project.parent, fake) as app, api(app) as http:
             row = await plan_row(http)
-            assert (row["pr_state"], row["pr_refusal"]) == ("open", refusal)
+            assert (row["pr_state"], row["pr_refusal"]) == ("refused", refusal)
 
     asyncio.run(second_run())
     # No commit on any branch, and nothing new in the Plan worktree or the main checkout.
@@ -107,10 +107,10 @@ def test_a_merged_plan_keeps_only_its_own_worktree_and_branch_and_is_never_pushe
             assert out(project, "rev-list", "--count", f"{head}..omnimaestro/plan-001") == "1"  # only the manual commit
 
             # Merge again: nothing changes.
-            events, state = len(app.state.published), app.state.registry.pr_states.read(PROJECT, 1)
+            events, state = len(app.state.published), app.state.registry.pr_states.history(vault)
             assert (await http.post(MERGE)).json()["state"] == "merged"
             assert app.state.prs.merged == ["https://example.test/pr/1"] and len(app.state.published) == events
-            assert app.state.registry.pr_states.read(PROJECT, 1) == state
+            assert app.state.registry.pr_states.history(vault) == state
 
     asyncio.run(scenario())
 
@@ -118,7 +118,7 @@ def test_a_merged_plan_keeps_only_its_own_worktree_and_branch_and_is_never_pushe
 def test_merge_is_refused_while_the_plan_has_unpushed_commits(project, fake):
     async def scenario():
         async with running(project.parent, fake) as app, api(app) as http:
-            await published(app, fake)
+            vault = await published(app, fake)
             git = app.state.registry.gits[PROJECT]
             git.push_plan = lambda number: None  # the push of the new commit does not happen yet
             out(git.plan_worktree(1), "-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", "late")
@@ -126,6 +126,6 @@ def test_merge_is_refused_while_the_plan_has_unpushed_commits(project, fake):
             response = await http.post(MERGE)
             assert response.status_code == 409 and response.json()["detail"] == UNPUSHED
             assert (await plan_row(http))["merge_blocked"] == UNPUSHED
-            assert app.state.prs.merged == [] and app.state.registry.pr_states.read(PROJECT, 1) == {"state": "open", "refusal": None}
+            assert app.state.prs.merged == [] and [(r["state"], r["refusals"]) for r in app.state.registry.pr_states.history(vault)] == [("open", [])]
 
     asyncio.run(scenario())

@@ -516,7 +516,8 @@ def test_with_every_card_done_the_push_reaches_the_bare_remote_and_one_pr_holds_
         "Opened by Omnimaestro: every card was approved by its evaluator and merged into this branch.\n"
     )
     assert [e.data for e in app.state.published if e.kind == "plan_published"] == [{"url": "https://example.test/pr/1"}]
-    assert vault.pull_request() == "https://example.test/pr/1"  # recorded: never published again
+    assert [r["url"] for r in app.state.registry.pr_states.history(vault)] == ["https://example.test/pr/1"]  # recorded: never published again
+    assert not vault.pr_path.exists()  # no PR.md
     assert not [e for card in vault.list_cards() for e in card.owed]
 
 
@@ -1019,7 +1020,7 @@ def test_a_plan_whose_publish_failed_is_published_at_the_next_startup_once(proje
             assert "plan_published" not in kinds(app) and "plan_publish_failed" not in kinds(app)
             return app.state.prs
 
-    assert asyncio.run(third_run()).created == []  # PR.md: never a second PR
+    assert asyncio.run(third_run()).created == []  # recorded: never a second PR
 
 
 @pytest.mark.edge

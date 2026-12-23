@@ -41,6 +41,7 @@ def test_rejecting_a_revision_in_planning_removes_only_its_documents_commits_the
         async with running(project.parent, fake) as app, api(app) as http:
             vault, feedback = await refused(app, fake, http)
             first = {p.name: p.read_bytes() for p in vault.path.rglob("*.md") if p.name != "PLAN.md"}
+            refusal = (await plan_row(http))["pr_refusal"]
             assert (await http.post(f"{PLAN_URL}/propose-fix", json={"feedback": feedback})).status_code == 201
             specifier = await briefed(vault, "SPEC")
             assert (await mcp(app, specifier, "spec_submit", REVISION_SPEC))["isError"] is False
@@ -59,7 +60,8 @@ def test_rejecting_a_revision_in_planning_removes_only_its_documents_commits_the
             assert out(worktree, "log", "-1", "--format=%s") == "PLAN-001: revision rejected"
             assert "SPEC-r2.md" not in out(worktree, "ls-tree", "-r", "--name-only", "HEAD")
             row = await plan_row(http)
-            assert (row["stage"], row["revision"], row["pr_state"], row["merge_blocked"], row["propose_fix"]) == ("execution", 1, "open", None, True)
+            assert (row["stage"], row["revision"], row["pr_state"], row["merge_blocked"], row["propose_fix"]) == ("execution", 1, "refused", None, True)
+            assert row["pr_refusal"] == refusal and row["revise"] is True  # the previous record's state, as it was
             assert [(i["id"], i["column"]) for i in row["items"] if i["kind"] == "card"] == [("CARD-01", "done")]
             assert (await http.post(f"{PLAN_URL}/reject", json={"revision": 2})).json()["revision"] == 2 and vault.path.exists()  # repeated: no-op
 

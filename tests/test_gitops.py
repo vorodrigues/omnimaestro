@@ -49,10 +49,12 @@ class FakePullRequests:
         self.merged: list[str] = []
 
     def find_open(self, repo, head):
-        return next((pr["url"] for pr in self.created if pr["head"] == head), None)
+        """The latest PR of `head` while `github` shows it open (a new PR is open)."""
+        return next((pr["url"] for pr in reversed(self.created) if pr["head"] == head), None) if self.github["state"] == "OPEN" else None
 
     def create(self, repo, head, base, title, body):
         self.created.append({"repo": repo, "head": head, "base": base, "title": title, "body": body, "url": f"https://example.test/pr/{len(self.created) + 1}"})
+        self.github["state"] = "OPEN"
         return self.created[-1]["url"]
 
     def view(self, repo, url):

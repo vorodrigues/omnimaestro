@@ -30,6 +30,7 @@ from omnimaestro.gitops import UNPUSHED, GitError, clone_project, create_project
 from omnimaestro.omnigent import OmnigentError
 from omnimaestro.omnigent_client import OmnigentClient
 from omnimaestro.plan_parser import PlanValidationError
+from omnimaestro.pr_state import pull_request_view
 from omnimaestro.vault import Card, Document, FrozenFileError, PlanVault, VaultError, init_project_vault
 
 DEFAULT_WINDOW = "1d"
@@ -186,25 +187,29 @@ def plan_view(state, project: str, path: Path, cutoff: datetime, errors: dict[st
     return {
         "project": project, "number": vault.number, "id": vault.id, "slug": vault.slug, "title": first.title, "description": first.description,
         "stage": stage, "revision": current, "revisions": history,
-        "pull_request": vault.pull_request(), **_pull_request_state(state, project, vault, in_progress),
+        **_pull_request_state(state, project, vault, in_progress),
         "active": any(item["active"] for item in items), "items": items,
     }
 
 
 def _pull_request_state(state, project: str, vault: PlanVault, in_progress: bool) -> dict:
-    """`pr_state` (null until published), `pr_refusal` (the last merge refusal: reason, message, checks, comments and
-    feedback), `merge_blocked` (why Merge is unavailable for an open PR, else null) and `propose_fix` (available: a
-    refusal recorded, the PR open and no revision in progress)."""
-    if vault.pull_request() is None:
-        return {"pr_state": None, "pr_refusal": None, "merge_blocked": None, "propose_fix": False}
-    record, blocked = state.registry.pr_states.read(project, vault.number), None
-    if record["state"] == "open":
+    """From the latest PR record (SPEC-3-1 "Estado do PR"): `pr_state` (null until published; `open`, `refused`,
+    `merged`, `closed`; `open` while a revision r >= 2 is in progress), `pr_url` (also `pull_request`), `pr_refusal`
+    (the last merge refusal while `refused`: reason, kind, message, checks, comments, feedback, refused_at),
+    `merge_blocked` (why Merge is unavailable for an open or refused PR, else null), `revise` (the revision action is
+    available: open or refused, no revision in progress) and `propose_fix` (`revise` while `refused`)."""
+    pr = pull_request_view(state.registry.pr_states.history(vault), vault.revision)
+    in_progress, blocked = in_progress or not pr["current"], None
+    if pr["state"] in ("open", "refused"):
         if in_progress:
             blocked = "A revision is in progress"
         elif state.registry.gits[project].plan_unpushed(vault.number):
             blocked = UNPUSHED
-    propose_fix = record["state"] == "open" and record["refusal"] is not None and not in_progress
-    return {"pr_state": record["state"], "pr_refusal": record["refusal"], "merge_blocked": blocked, "propose_fix": propose_fix}
+    revise = pr["state"] in ("open", "refused") and not in_progress
+    return {
+        "pull_request": pr["url"], "pr_url": pr["url"], "pr_state": pr["state"], "pr_refusal": pr["refusal"], "merge_blocked": blocked,
+        "revise": revise, "propose_fix": revise and pr["state"] == "refused",
+    }
 
 
 def _plan_number(text: str | None) -> int | None:
@@ -414,7 +419,11 @@ def api_router() -> APIRouter:
         recorded, the PR open and no revision in progress (409 otherwise)."""
         state = request.app.state
         _project(state, project)
-        if state.registry.pr_states.read(project, number)["refusal"] is None:
+        try:
+            vault = state.registry.plan_vault(project, number)
+        except VaultError as error:
+            raise HTTPException(404, str(error)) from None
+        if pull_request_view(state.registry.pr_states.history(vault), vault.revision)["state"] != "refused":
             raise HTTPException(409, f"{project} PLAN-{number:03d} has no merge refusal to fix")
         revision = await _act(_engine(state).create_revision(project, number, body.feedback, body.instructions))
         return {"project": project, "number": number, "revision": revision}

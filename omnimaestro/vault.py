@@ -620,15 +620,12 @@ class PlanVault:
 
     @property
     def pr_path(self) -> Path:
-        """Optional `PR.md`: the Plan's pull request, written once it is opened."""
+        """`PR.md` of a Plan published before SPEC-3-1 (no longer written: the PR history is outside the vault)."""
         return self.path / "PR.md"
 
-    def pull_request(self) -> str | None:
-        return _load(self.pr_path)[0].get("url") if self.pr_path.is_file() else None
-
-    def record_pull_request(self, url: str) -> None:
-        with _LOCK:
-            _atomic_write(self.pr_path, _dump({"url": url, "published_at": now()}, f"# {self.id} pull request\n\n{url}\n"))
+    def legacy_pull_request(self) -> dict | None:
+        """`url` and `published_at` of `PR.md`, if any."""
+        return _load(self.pr_path)[0] if self.pr_path.is_file() else None
 
     def _sync(self) -> None:
         # The files are written: a failing index refresh must not fail (and half-apply) the caller's transition.

@@ -20,7 +20,7 @@ class Registry:
     ):
         self.projects = {project.name: project for project in projects}
         self.index = index
-        self.pr_states = pr_states  # each published Plan's PR state and last merge refusal (set by the app)
+        self.pr_states = pr_states  # each Plan's PR history: one record per published revision (set by the app)
         self.versioning = versioning
         self.worktrees_root = worktrees_root
         self.gits = {project.name: ProjectGit(project.path, worktrees_root, versioning=versioning) for project in projects}
