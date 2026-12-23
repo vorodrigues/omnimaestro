@@ -65,8 +65,11 @@ class PullRequestStates:
         if legacy is None:
             return []
         refusal = stored.get("refusal")
+        # The older engine pushed every completed revision to the same PR: it is the latest one with all its cards Done.
+        cards = vault.list_cards(strict=False)
+        revision = max((r for r in vault.revisions() if (own := [c for c in cards if c.revision == r]) and all(c.column == "done" for c in own)), default=1)
         return [{
-            "revision": 1, "url": legacy["url"], "published_at": legacy.get("published_at"), "state": stored.get("state", "open"),
+            "revision": revision, "url": legacy["url"], "published_at": legacy.get("published_at"), "state": stored.get("state", "open"),
             "refusals": [refusal] if refusal else [],
         }]
 
