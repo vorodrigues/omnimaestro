@@ -1,6 +1,6 @@
 """Serve the UI against a throwaway Root, for checking it in a browser (not a test). Never touches a real Omnigent.
 
-    uv run python tests/ui_demo.py static DIR PORT   # crafted vault, every card state; board only (no engine)
+    uv run python tests/ui_demo.py static DIR PORT   # crafted vault, every card state; board only (no engine); PLAN-010: cell heights
     uv run python tests/ui_demo.py live DIR PORT     # the engine on the fake Omnigent; `with-remote` and `gamma`
 
 DIR must not exist. The index and worktrees go to DIR/xdg-state, git ignores the user's config. In `live`, play an
@@ -65,6 +65,12 @@ def seed_static(root: Path) -> None:
     ])
     write_plan(alpha, 9, "concluido", spec(ago(hours=2), title="Finished"), approved(9), [
         Card("CARD-01", "Done", column="done", updated_at=ago(hours=1)),
+    ])
+    # Cell heights (PLAN-3): 8 short cards in Backlog and 3 taller (blocked, with a reason) in Executing, on one row.
+    write_plan(alpha, 10, "alturas", spec(ago(hours=2), title="Cell heights"), approved(10), [
+        *(Card(f"CARD-{k:02d}", f"Short {k}", updated_at=ago(minutes=k)) for k in range(1, 9)),
+        *(Card(f"CARD-{k:02d}", f"Tall card {k} with a longer title", column="executing", attention="blocked", updated_at=ago(minutes=k),
+               generator_session_id=f"gen-{k}", log=[LogEntry(0, "blocked", "Executing exceeded its timeout of 3600 seconds.")]) for k in range(9, 12)),
     ])
     write_plan(new_project(root, "delta"), 1, "pronto", spec(ago(hours=3), title="Finished too"), approved(1), [
         Card("CARD-01", "Done 1", column="done", updated_at=ago(hours=2)),

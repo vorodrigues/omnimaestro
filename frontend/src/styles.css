@@ -137,7 +137,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
 /* Layout */
 .topbar { display: flex; align-items: center; gap: 24px; padding: 10px 24px; border-bottom: 1px solid var(--border); background: var(--sidebar); flex-wrap: wrap; }
 .topbar h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.025em; margin: 0; }
-.agents { margin-left: auto; }
+.agents, .enable-notifications { margin-left: auto; }
+.agents + .enable-notifications { margin-left: 0; }
 
 .filters { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
 .filter { display: flex; align-items: center; gap: 8px; }
@@ -182,7 +183,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); widt
   position: relative; box-sizing: border-box; padding: 8px; border-top: 1px solid var(--border); border-left: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 8px; min-height: 48px;
 }
-.cell.scrolls { overflow-y: auto; overscroll-behavior: contain; }
+/* The cards scroll in a layer filling the whole cell (its height set by Board.tsx `useRowHeight`). */
+.cell-cards { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+.cell-cards > * { flex: none; }
 .cell.summary { min-height: 0; justify-content: center; }
 .project-cell { border-top: none; }
 .count { font-family: var(--font-mono); font-size: var(--text-sm); font-weight: 500; }

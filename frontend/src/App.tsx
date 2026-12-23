@@ -3,6 +3,7 @@ import { type Board as BoardData, DEFAULT_FILTERS, type Filters, fetchBoard, fet
 import Board, { type Selection } from "./Board";
 import CardModal from "./CardModal";
 import FilterBar from "./FilterBar";
+import { type Notifiable, notify, useNotificationPermission } from "./notifications";
 
 // The card of the deep link `/?project=<name>&plan=<nnn>&card=<SPEC|PLAN|CARD-kk>[&revision=<r>]` (the detail modal
 // opens on it; a SPEC/PLAN of the given revision, default the latest).
@@ -19,6 +20,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Selection | null>(selectionFromUrl);
   const latest = useRef(0);
+  const notifications = useNotificationPermission();
 
   const refresh = useCallback(async () => {
     const call = ++latest.current;
@@ -52,7 +54,13 @@ export default function App() {
     source.onmessage = (message) => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => refreshRef.current(), 100);
-      const event = JSON.parse(message.data) as { kind: string; project?: string; plan?: number };
+      const event = JSON.parse(message.data) as { kind: string; project?: string; plan?: number; notification?: Notifiable | null };
+      if (event.notification) {
+        notify(event.notification, (link) => {
+          window.history.pushState(null, "", link);
+          setSelected(selectionFromUrl());
+        });
+      }
       const open = selectedRef.current;
       if (open && (event.kind === "ready" || (event.project === open.project && event.plan === open.plan))) setPlanTick((n) => n + 1);
     };
@@ -87,6 +95,7 @@ export default function App() {
             Agents {board.agents.in_use}/{board.agents.max}
           </span>
         )}
+        {notifications.asking && <button type="button" className="btn sm enable-notifications" onClick={notifications.request}>Enable notifications</button>}
       </header>
       {error && <div className="banner error">{error}</div>}
       {board && board.errors.length > 0 && (

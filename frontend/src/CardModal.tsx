@@ -1,4 +1,4 @@
-import { type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { type Dispatch, type ReactNode, type SetStateAction, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   type AskedQuestion, MAX_ITERATIONS, type Detail, type Question, answer, attempt, approve, fetchCard, regenerate, rejectPlan, retry,
 } from "./api";
@@ -30,6 +30,7 @@ export default function CardModal({ selection, tick, onClose, onChanged }: Props
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [drafts, setDrafts] = useState<Drafts>({}); // the answers being written, shared by the Details and Chat tabs
   const latest = useRef(0);
 
   const load = useCallback(async () => {
@@ -103,13 +104,16 @@ export default function CardModal({ selection, tick, onClose, onChanged }: Props
             !error && <p className="muted">Loading...</p>
           ) : tab === "details" ? (
             detail.kind === "card" ? (
-              <CardDetails s={selection} detail={detail} onUpdate={update} />
+              <CardDetails s={selection} detail={detail} onUpdate={update} drafts={[drafts, setDrafts]} />
             ) : (
-              <DocumentDetails s={selection} detail={detail} onUpdate={update} onRejected={onClose} setConfirm={setConfirm} />
+              <DocumentDetails s={selection} detail={detail} onUpdate={update} onRejected={onClose} setConfirm={setConfirm} drafts={[drafts, setDrafts]} />
             )
           ) : tab === "chat" ? (
             <SessionGate detail={detail}>
-              <ChatTab key={detail.session_id} s={selection} />
+              <ChatTab
+                key={detail.session_id} s={selection} footerKey={detail.questions[0]?.elicitation_id}
+                footer={<PendingQuestion s={selection} detail={detail} onUpdate={update} drafts={[drafts, setDrafts]} />}
+              />
             </SessionGate>
           ) : tab === "terminal" ? (
             <SessionGate detail={detail}>
@@ -207,9 +211,10 @@ type DocProps = {
   onUpdate: (d: Detail) => void;
   onRejected: () => void;
   setConfirm: (c: Confirm) => void;
+  drafts: SharedDrafts;
 };
 
-function DocumentDetails({ s, detail, onUpdate, onRejected, setConfirm }: DocProps) {
+function DocumentDetails({ s, detail, onUpdate, onRejected, setConfirm, drafts }: DocProps) {
   const reviewing = detail.status === "under_review";
   const blocked = detail.attention === "blocked"; // a PLAN whose planner never submitted: Regenerate resumes it
   const label = detail.id;
@@ -284,7 +289,7 @@ function DocumentDetails({ s, detail, onUpdate, onRejected, setConfirm }: DocPro
           <div className="alert-description">Regenerate with instructions resumes the planner.</div>
         </div>
       )}
-      <QuestionArea s={s} detail={detail} onUpdate={onUpdate} />
+      <QuestionArea s={s} detail={detail} onUpdate={onUpdate} drafts={drafts} />
       {s.card === "SPEC" && detail.description && (
         <section>
           <h3>Initial description</h3>
@@ -345,7 +350,7 @@ const RETRY_TO = {
   executing: "Retry devolve o card ao generator (Executing)",
 };
 
-function CardDetails({ s, detail, onUpdate }: { s: Selection; detail: Detail; onUpdate: (d: Detail) => void }) {
+function CardDetails({ s, detail, onUpdate, drafts }: QuestionProps) {
   const [instructions, setInstructions] = useState("");
   const { busy, error, run } = useAction();
   const blocked = detail.attention === "blocked";
@@ -373,7 +378,7 @@ function CardDetails({ s, detail, onUpdate }: { s: Selection; detail: Detail; on
       {detail.alerts.map((a) => (
         <div key={a} className="alert warning" role="status"><div className="alert-description">{a}</div></div>
       ))}
-      <QuestionArea s={s} detail={detail} onUpdate={onUpdate} />
+      <QuestionArea s={s} detail={detail} onUpdate={onUpdate} drafts={drafts} />
       <dl className="meta">
         <dt>Iteration</dt><dd>{attempt(detail.iteration)} of {MAX_ITERATIONS}</dd>
         <dt>Depends on</dt><dd>{detail.depends_on?.length ? detail.depends_on.join(", ") : "none"}</dd>
@@ -436,11 +441,17 @@ function CardDetails({ s, detail, onUpdate }: { s: Selection; detail: Detail; on
 
 // --- Questions ----------------------------------------------------------------------
 
-function QuestionArea({ s, detail, onUpdate }: { s: Selection; detail: Detail; onUpdate: (d: Detail) => void }) {
-  const [current, ...queued] = detail.questions;
+// The draft answers of each pending question (by elicitation): the choices and the "Other" texts, per question text.
+type Draft = { chosen: Record<string, string[]>; other: Record<string, string> };
+type Drafts = Record<string, Draft>;
+type SharedDrafts = [Drafts, Dispatch<SetStateAction<Drafts>>];
+type QuestionProps = { s: Selection; detail: Detail; onUpdate: (d: Detail) => void; drafts: SharedDrafts };
+
+function QuestionArea(props: QuestionProps) {
+  const { detail } = props;
   return (
     <>
-      {current && <QuestionAlert key={current.elicitation_id} s={s} question={current} queued={queued.length} onUpdate={onUpdate} />}
+      <PendingQuestion {...props} />
       {detail.awaiting_slot && (
         <div className="alert info" role="status" data-alert="waiting">
           <div className="alert-title">Waiting for an agent slot</div>
@@ -458,14 +469,30 @@ function QuestionArea({ s, detail, onUpdate }: { s: Selection; detail: Detail; o
   );
 }
 
+// The current pending question's alert and answer form: in the Details tab, and at the end of the Chat tab's history
+// (SPEC-3 "Perguntas na aba chat"), on the same draft.
+function PendingQuestion({ s, detail, onUpdate, drafts }: QuestionProps) {
+  const [current, ...queued] = detail.questions;
+  return current ? <QuestionAlert key={current.elicitation_id} s={s} question={current} queued={queued.length} onUpdate={onUpdate} drafts={drafts} /> : null;
+}
+
 // AskUserQuestion (SPEC-2 "Perguntas dos agentes"): several questions get one tab each plus a final "Submit" tab, the only
 // place to send from; ←/→ switch tabs, except in a text field. A single question shows directly, with its own send button.
-function QuestionAlert({ s, question, queued, onUpdate }: { s: Selection; question: Question; queued: number; onUpdate: (d: Detail) => void }) {
+type AlertProps = { s: Selection; question: Question; queued: number; onUpdate: (d: Detail) => void; drafts: SharedDrafts };
+
+function QuestionAlert({ s, question, queued, onUpdate, drafts: [drafts, setDrafts] }: AlertProps) {
   const asked = question.params.ask_user_question?.questions ?? [];
   const tabbed = asked.length > 1;
   const [tab, setTab] = useState(0); // asked.length is the Submit tab
-  const [chosen, setChosen] = useState<Record<string, string[]>>({});
-  const [other, setOther] = useState<Record<string, string>>({});
+  const id = question.elicitation_id;
+  const { chosen, other } = drafts[id] ?? { chosen: {}, other: {} };
+  const edit = <K extends keyof Draft>(part: K, change: (now: Draft[K]) => Draft[K]) =>
+    setDrafts((all) => {
+      const draft = all[id] ?? { chosen: {}, other: {} };
+      return { ...all, [id]: { ...draft, [part]: change(draft[part]) } };
+    });
+  const setChosen = (change: (c: Draft["chosen"]) => Draft["chosen"]) => edit("chosen", change);
+  const setOther = (change: (o: Draft["other"]) => Draft["other"]) => edit("other", change);
   const { busy, error, run } = useAction();
 
   const send = (action: "accept" | "decline", content: Record<string, string | string[]> | null) =>

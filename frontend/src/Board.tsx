@@ -19,7 +19,7 @@ const STATUS: Record<DocStatus, [icon: string, label: string]> = {
   approved: ["✓", "Approved"],
 };
 
-// A cell shows at most this many cards; beyond that it scrolls on its own.
+// A row's cells are as tall as the tallest of their first this many cards; beyond that a cell scrolls on its own.
 const CELL_CARDS = 4;
 
 // Manual expand/collapse choices, per Project (`project:<name>`) and per Plan (`plan:<name>/<number>`).
@@ -162,6 +162,7 @@ function PlanRow({ plan, activeCards, expansion, selected, onSelect, onChanged }
   const expanded = expansion.isExpanded(key, () => startsExpanded(plan));
   const items = planCards(plan, activeCards);
   const revised = (plan.revisions?.length ?? 1) > 1; // the SPEC/PLAN cards show their revision `r<r>`
+  const cells = useRowHeight();
   return (
     <>
       <div className="row-head plan-head" role="rowheader" data-project={plan.project} data-plan={plan.number} data-expanded={expanded}>
@@ -176,7 +177,7 @@ function PlanRow({ plan, activeCards, expansion, selected, onSelect, onChanged }
       {expanded ? COLUMNS.map(([column]) => {
         const cards = items.filter((item) => item.column === column);
         return (
-          <Cell key={column} column={column} count={cards.length}>
+          <Cell key={column} column={column} count={cards.length} cells={cells}>
             {cards.map((item) => {
               const revision = revised && item.kind !== "card" ? item.revision ?? undefined : undefined;
               const isSelected = selected?.project === plan.project && selected.plan === plan.number && selected.card === item.id
@@ -243,28 +244,43 @@ function PullRequest({ plan, url, onChanged }: { plan: PlanView; url: string; on
   );
 }
 
-// A cell holding more than CELL_CARDS cards is capped at the height of its first CELL_CARDS cards (they vary in height)
-// and scrolls on its own; refit on every render and when the column width (so the card wrapping) changes.
-function Cell({ column, count, children }: { column: Column; count: number; children: ReactNode }) {
-  const ref = useRef<HTMLDivElement>(null);
+// SPEC-3 "Altura das células": every cell of a Plan row gets the height of the tallest of its cells' first CELL_CARDS cards
+// (all of them when fewer; the cards vary in height). The cards scroll in a layer filling the whole cell. Refit on every
+// render (content) and when a card's size changes (the column width, so the card wrapping): the cards are observed, not
+// the cells this sets.
+function useRowHeight() {
+  const cells = useRef(new Set<HTMLDivElement>());
   useLayoutEffect(() => {
-    const cell = ref.current!;
-    if (count <= CELL_CARDS) {
-      cell.style.maxHeight = "";
-      return;
-    }
     const fit = () => {
-      const last = cell.children[CELL_CARDS - 1] as HTMLElement;
-      cell.style.maxHeight = `${cell.clientTop + last.offsetTop + last.offsetHeight + parseFloat(getComputedStyle(cell).paddingBottom)}px`;
+      let height = 0;
+      for (const cell of cells.current) {
+        const scroll = cell.firstElementChild as HTMLElement;
+        const last = scroll.children[Math.min(scroll.children.length, CELL_CARDS) - 1] as HTMLElement | undefined;
+        if (!last) continue;
+        const bottom = last.getBoundingClientRect().bottom - scroll.getBoundingClientRect().top + scroll.scrollTop; // unrounded
+        height = Math.max(height, Math.ceil(cell.clientTop + bottom + parseFloat(getComputedStyle(scroll).paddingBottom)));
+      }
+      for (const cell of cells.current) cell.style.minHeight = height ? `${height}px` : "";
     };
     fit();
     const observer = new ResizeObserver(fit);
-    observer.observe(cell);
+    for (const cell of cells.current) for (const card of cell.firstElementChild!.children) observer.observe(card);
     return () => observer.disconnect();
   });
+  return cells.current;
+}
+
+function Cell({ column, count, cells, children }: { column: Column; count: number; cells: Set<HTMLDivElement>; children: ReactNode }) {
+  const ref = (cell: HTMLDivElement | null) => {
+    if (!cell) return;
+    cells.add(cell);
+    return () => {
+      cells.delete(cell);
+    };
+  };
   return (
     <div ref={ref} className={count > CELL_CARDS ? "cell scrolls" : "cell"} role="gridcell" data-column={column}>
-      {children}
+      <div className="cell-cards">{children}</div>
     </div>
   );
 }
@@ -335,7 +351,6 @@ function CardTile({ item, revision, selected, onClick }: { item: Item; revision?
           <span className="badge alert" title={item.alerts.join("\n")}>Alert</span>
         )}
       </div>
-      {item.attention === "blocked" && item.blocked_reason && <div className="reason">{item.blocked_reason}</div>}
     </a>
   );
 }

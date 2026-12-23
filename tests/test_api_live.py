@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 
 import httpx2
+import pytest
 import uvicorn
 import websockets
 
@@ -12,7 +13,10 @@ from conftest import free_port
 from fake_omnigent import sse
 from omnimaestro.agents import MCP_PATH, SESSION_HEADER
 from omnimaestro.omnigent_client import OmnigentClient
-from test_core import DESCRIPTION, PROJECT, SPEC_BODY, TITLE, briefed, fake, project, running, until  # noqa: F401 (fixtures)
+from test_core import (  # noqa: F401 (fixtures)
+    ANSWER, DESCRIPTION, PROJECT, QUESTION, SPEC_BODY, TITLE, briefed, fake, mcp, messages, project, running, smtp_args, until,
+)
+from test_core_cards import DAG_PLAN, assigned, finish, ready
 
 
 def card(name: str) -> str:
@@ -66,6 +70,57 @@ def test_a_change_made_through_mcp_reaches_a_subscribed_client_without_a_new_que
                     assert approved.status_code == 200
                     event = await next_data(lines)
                     assert event["kind"] == "spec_approved" and event["snapshot"]["items"][0]["status"] == "approved"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("email", [False, True], ids=["without-email", "with-email"])
+def test_each_notifiable_event_reaches_the_event_stream_with_project_plan_item_and_type(project, fake, smtp_sink, email):
+    async def scenario():
+        async with running(project.parent, fake, *(smtp_args(smtp_sink) if email else [])) as app, serving(app) as host:
+            engine, notified = app.state.engine, []
+            async with httpx2.AsyncClient(base_url=f"http://{host}", timeout=10) as http, http.stream("GET", "/api/events") as stream:
+                lines = stream.aiter_lines()
+                assert await next_data(lines) == {"kind": "ready"}
+
+                async def collect():
+                    while True:
+                        event = await next_data(lines, 120)
+                        if event["notification"]:
+                            notified.append(event["notification"])
+
+                collector = asyncio.create_task(collect())
+                vault = await engine.create_plan(PROJECT, TITLE, DESCRIPTION)
+                specifier = await briefed(vault, "SPEC")
+                fake.sessions[specifier]["pending_elicitations"].append(QUESTION)  # question
+                await until(lambda: vault.read_spec().attention == "question")
+                await engine.answer(PROJECT, 1, "SPEC", ANSWER)
+                await until(lambda: not vault.read_spec().held_answers)
+                await mcp(app, specifier, "spec_submit", SPEC_BODY)  # SPEC submitted
+                fake.reply(specifier, "SPEC submitted.")
+                await engine.approve(PROJECT, 1, "SPEC")
+                planner = await briefed(vault, "PLAN")
+                for turn in (1, 2, 3):  # PLAN blocked
+                    await until(lambda: len(messages(fake, planner)) == turn and not vault.read_plan().owed)
+                    fake.reply(planner, "No PLAN.")
+                await until(lambda: vault.read_plan().attention == "blocked")
+                await engine.regenerate(PROJECT, 1, "PLAN", "Use plan_submit.")
+                await until(lambda: messages(fake, planner)[-1] == "Use plan_submit.")
+                await mcp(app, planner, "plan_submit", DAG_PLAN)  # PLAN submitted
+                fake.reply(planner, "PLAN submitted.")
+                await engine.approve(PROJECT, 1, "PLAN")
+                generator = await assigned(app, vault, "CARD-01")
+                for turn in (1, 2, 3):  # card blocked
+                    await until(lambda: len(messages(fake, generator)) == turn and ready(vault, "CARD-01", generator))
+                    fake.reply(generator, "No final JSON.")
+                await until(lambda: vault.read_card("CARD-01").attention == "blocked")
+                await assigned(app, vault, "CARD-03")
+                await finish(app, fake, vault, "CARD-03")  # card done
+                await until(lambda: len(notified) == 6)
+                collector.cancel()
+            assert notified == [{"project": PROJECT, "plan": 1, "item": item, "type": kind} for item, kind in (
+                ("SPEC", "question"), ("SPEC", "submitted"), ("PLAN", "plan_blocked"), ("PLAN", "submitted"), ("CARD-01", "blocked"), ("CARD-03", "done"),
+            )]
 
     asyncio.run(scenario())
 

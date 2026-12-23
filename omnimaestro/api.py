@@ -3,7 +3,8 @@ chat and terminal of each card's current session, proxied from Omnigent.
 
 Reads go through the index (which Plans exist, the active window) and the files (the item details). Actions go to the
 engine and return once it has validated and written the intent, before any delivery to an agent. Every EventBus event
-is relayed to the subscribers of `/api/events`, with the Plan as its files say after the change.
+is relayed to the subscribers of `/api/events`, with the Plan as its files say after the change; the five notifiable
+ones (SPEC-3 "Notificações locais", the events that also owe an email) carry `notification: {project, plan, item, type}`.
 """
 
 from __future__ import annotations
@@ -38,6 +39,9 @@ CARD_ID_RE = re.compile(r"^(SPEC|PLAN|CARD-\d{2})$")
 HEARTBEAT = 15.0  # seconds between keep-alive comments on an idle event stream
 MAIN_TERMINAL = "terminal_claude_main"
 DOCUMENT_EVENTS = {"spec_submitted": "SPEC", "plan_submitted": "PLAN"}
+# The notifiable events (the ones that owe an email, with or without email configured) and their `type`.
+NOTIFIABLE = {"spec_submitted": "submitted", "plan_submitted": "submitted", "question_asked": "question", "card_done": "done",
+              "card_blocked": "blocked", "plan_blocked": "plan_blocked"}
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
@@ -344,8 +348,9 @@ def _event_view(state, event: Event, window: timedelta) -> dict:
         except VaultError:
             pass
     card = event.card or DOCUMENT_EVENTS.get(event.kind)  # the MCP document tools publish without a card
+    notification = {"project": event.project, "plan": event.plan, "item": card, "type": NOTIFIABLE[event.kind]} if event.kind in NOTIFIABLE else None
     return {"kind": event.kind, "project": event.project, "plan": event.plan, "card": card, "session": event.session,
-            "data": event.data, "snapshot": snapshot}
+            "data": event.data, "snapshot": snapshot, "notification": notification}
 
 
 # --- Routes -------------------------------------------------------------------------

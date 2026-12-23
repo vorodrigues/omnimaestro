@@ -1,10 +1,11 @@
-import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, type KeyboardEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { type ChatItem, cardPath, fetchChat, revisionQuery, sendChat } from "./api";
 import type { Selection } from "./Board";
 
 // Chat with the card's current session, as Omnigent's: the history (GET C/chat) refreshed on the live events of the
 // session (C/chat/stream: no replay, so the history is read after `omnimaestro.ready`; reconnect after `omnimaestro.end`).
-// The parent remounts it (key) when the current session changes.
+// The parent remounts it (key) when the current session changes. `footer` (the pending question's answer form) ends the
+// history; a new `footerKey` scrolls to it.
 
 const TEXT_BLOCKS = new Set(["input_text", "output_text", "text"]);
 const squash = (text: string) => text.split(/\s+/).join(" ").trim();
@@ -16,7 +17,7 @@ function itemText(item: ChatItem): string {
 
 type Pending = { text: string; after: number }; // sent, not in the history yet (`after`: history length when sent)
 
-export default function ChatTab({ s }: { s: Selection }) {
+export default function ChatTab({ s, footer, footerKey }: { s: Selection; footer?: ReactNode; footerKey?: string }) {
   const [items, setItems] = useState<ChatItem[] | null>(null);
   const [streaming, setStreaming] = useState("");
   const [working, setWorking] = useState(false);
@@ -85,7 +86,7 @@ export default function ChatTab({ s }: { s: Selection }) {
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
-  }, [items, streaming, pending]);
+  }, [items, streaming, pending, footerKey]);
 
   const send = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -128,6 +129,7 @@ export default function ChatTab({ s }: { s: Selection }) {
         ))}
         {streaming && <div className="msg assistant" data-role="assistant"><div className="msg-body">{streaming}</div></div>}
         {working && !streaming && <div className="working" aria-live="polite">Working...</div>}
+        {footer}
       </div>
       {error && <p className="form-error" role="alert">{error}</p>}
       <form className="composer" onSubmit={send} aria-label="Send a message">
